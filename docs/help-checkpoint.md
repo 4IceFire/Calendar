@@ -1,4 +1,12 @@
-# Help v1 checkpoint — November 28, 2026
+# Help v1 checkpoint
+
+## Local guidance completed — November 29, 2026 (Brisbane)
+
+Owner message `1576321609982025759` authorizes the Help-only AGENTS guidance edit and finishing this local review handoff. The default-profile instruction-file prompt setting was explicitly disabled at the owner's request using the supported Hermes configuration; command approval remains `smart`. A normal foreground `patch` successfully updated AGENTS.md without a prompt, bypass or service restart. Other profiles, production, deployment and remote publication remain out of scope.
+
+Added Help architecture/storage, submit-only/private-Admin security, outbox/receipt semantics, release prerequisites and isolated test guidance. No application/runtime/UI code changed after candidate `e2a32973cceedeab4a42aa788e1cd297419478cd`. Fresh parent verification used the existing TDeck test virtualenv and private scratch working directory: **13 Help API/storage/notification tests passed** in 39.795s. The prior **50 selected regression passes** and earlier browser evidence below remain valid source evidence, not fresh full-suite/browser runs. Git diff whitespace checks are clean.
+
+The protected-file blocker is resolved. This is a local candidate for human review, not owner acceptance, done, merged or deployed. Remaining release prerequisites are the private live receiver/runner provisioning and verified durable notification failure/dedup receipts; no real Discord/Telegram delivery is claimed. Earlier blocked checkpoints below are preserved as history, not current unresolved AGENTS work.
 
 ## Authorized continuation (owner message 1576225947982503947)
 
