@@ -74,18 +74,60 @@ class NotificationTests(unittest.TestCase):
             self.assertEqual(help_notifications.drain_once(store, base_url='', secrets={}), 0)
             self.assertTrue(all(d['state'] == 'uncertain' for d in store.list_requests()[0]['deliveries']))
 
-    def test_receiver_cannot_hold_worker_open_with_slow_body(self):
+    def test_fragmented_receipt_is_read_completely_before_acknowledging(self):
         import help_notifications
-        from unittest.mock import patch
-        import io
-        class Response(io.BytesIO):
-            status = 200
-            def read(self, *args):
-                raise AssertionError('read() can wait indefinitely on a drip-fed body; use one bounded read1')
-        response = Response(json.dumps({'status': 'delivered', 'delivery_id': 'delivery'}).encode())
-        with patch('urllib.request.OpenerDirector.open', return_value=response):
-            self.assertEqual(help_notifications.send('http://127.0.0.1:1', 'secret', 'discord', 'delivery', {'id': 'a' * 32, 'category': 'problem'})[0], 'delivered')
+        receipts = []
+        class Receiver(BaseHTTPRequestHandler):
+            def log_message(self, format, *args): pass
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                receipts.append(body['delivery_id'])
+                raw = json.dumps({'status': 'delivered', 'delivery_id': body['delivery_id']}).encode()
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw[:12]); self.wfile.flush()
+                time.sleep(0.15)  # Ordinary packet fragmentation, well inside all deadlines.
+                self.wfile.write(raw[12:]); self.wfile.flush()
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Receiver)
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        try:
+            state, _ = help_notifications.bounded_send(
+                f'http://127.0.0.1:{server.server_port}', 'fixture-secret', 'discord',
+                'fragmented-delivery', {'id': 'a' * 32, 'category': 'problem'})
+            self.assertEqual(state, 'delivered')
+            self.assertEqual(receipts, ['fragmented-delivery'])
+        finally:
+            server.shutdown(); server.server_close(); thread.join(2)
 
+
+    def test_drip_fed_receipt_still_obeys_real_process_deadline(self):
+        import help_notifications
+        stop = threading.Event()
+        class Receiver(BaseHTTPRequestHandler):
+            def log_message(self, format, *args): pass
+            def do_POST(self):
+                self.rfile.read(int(self.headers['Content-Length']))
+                self.send_response(200)
+                self.send_header('Content-Length', '10000')
+                self.end_headers()
+                try:
+                    while not stop.is_set():
+                        self.wfile.write(b' '); self.wfile.flush()
+                        stop.wait(0.1)  # Keeps each socket read alive beyond the process deadline.
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Receiver)
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        try:
+            started = time.monotonic()
+            state, _ = help_notifications.bounded_send(
+                f'http://127.0.0.1:{server.server_port}', 'fixture-secret', 'discord',
+                'drip-delivery', {'id': 'a' * 32, 'category': 'problem'})
+            self.assertEqual(state, 'uncertain')
+            self.assertLess(time.monotonic() - started, 12)
+        finally:
+            stop.set(); server.shutdown(); server.server_close(); thread.join(2)
 
     def test_dns_or_tls_cannot_exceed_absolute_worker_deadline(self):
         import help_notifications

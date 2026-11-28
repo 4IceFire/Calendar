@@ -46,7 +46,9 @@ def send(base_url, secret, destination, delivery_id, item):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     try:
         with opener.open(req, timeout=3) as response:
-            payload = json.loads(response.read1(4097))
+            # Complete a size-limited receipt, including fragmented packets. The
+            # enclosing sender process deadline bounds even a drip-fed body.
+            payload = json.loads(response.read(4097))
             if response.status == 200 and payload.get('status') == 'delivered' and payload.get('delivery_id') == delivery_id:
                 return 'delivered', ''
             return 'uncertain', 'Receiver did not confirm delivery; duplicate/accepted is not a delivery receipt.'
