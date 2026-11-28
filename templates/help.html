@@ -1,0 +1,18 @@
+{% extends 'base.html' %}
+{% set page_title = 'Help' %}
+{% block content %}
+<div class="card mx-auto" style="max-width: 42rem"><div class="card-body">
+<p>Tell an administrator about a problem, request access or suggest a feature. Do not include passwords, tokens or private diagnostics.</p>
+<form id="help-form" data-key="{{ submission_key }}">
+<label class="form-label" for="help-category">Request type</label>
+<select id="help-category" class="form-select mb-3"><option value="problem">Problem/help</option><option value="access">Access request</option><option value="feature">Feature suggestion</option></select>
+<label class="form-label" for="help-subject">Subject</label><input id="help-subject" class="form-control mb-3" maxlength="120" required>
+<label class="form-label" for="help-description">Description</label><textarea id="help-description" class="form-control mb-3" rows="6" maxlength="4000" required></textarea>
+<button class="btn btn-primary" type="submit">Send request</button>
+<p id="help-result" role="status" class="mt-3 mb-0" aria-live="polite"></p>
+</form>
+<p class="small text-muted mt-3 mb-0">Access requests do not change permissions. Feature suggestions go to owner review, not directly into development.</p>
+{% if help_admin %}<a class="btn btn-outline-secondary mt-3" href="/admin/help-requests">Admin intake</a>{% endif %}
+</div></div>
+{% endblock %}
+{% block scripts %}<script src="{{ static_asset('help.js') }}"></script>{% endblock %}

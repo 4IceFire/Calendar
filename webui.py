@@ -3425,6 +3425,10 @@ def _api_policy(path: str, method: str) -> dict[str, Any] | None:
                 **({'service_tokens': False} if setup or p == '/api/props/order' else {})}
     if p.startswith('/api/config/service-tokens'):
         return {'scope': 'admin', 'pages': ('page:config',), 'service_tokens': False}
+    if p == '/api/help/requests':
+        return {'scope': 'read', 'pages': (), 'service_tokens': False}
+    if p == '/api/admin/help-requests' or p.startswith('/api/admin/help-requests/'):
+        return {'scope': 'admin', 'pages': (), 'service_tokens': False}
     if p.startswith('/api/admin/default-views/'):
         return {'scope': 'admin', 'pages': ('page:admin',), 'service_tokens': False}
     if p.startswith('/api/config/routing-presets'):
@@ -4123,6 +4127,10 @@ def _view_as_request_gate():
 @app.before_request
 def _auth_gate():
     p = request.path or ''
+    if _api_normalized_path(p) == '/api/help/requests':
+        request.max_content_length = 24576
+        if request.content_length is not None and request.content_length > 24576:
+            return _api_json_error(413, 'request_too_large', 'Help request exceeds 24576 bytes.')
     if _is_media_upload_path(p):
         # Enforce streaming multipart size before authentication/CSRF accesses
         # request.form, including bodies with no Content-Length header.
@@ -4236,7 +4244,7 @@ def _auth_gate():
     view_fn = app.view_functions.get(request.endpoint)
     page_key = getattr(view_fn, '_required_page_key', None) if view_fn else None
     any_page_keys = getattr(view_fn, '_required_any_page_keys', ()) if view_fn else ()
-    if p == '/account/password':
+    if p == '/account/password' or request.endpoint in ('help_page', 'admin_help_page'):
         return None
     if any_page_keys:
         if any(can_access(key) for key in any_page_keys):
@@ -4261,6 +4269,93 @@ def _request_entity_too_large(error):
                             details={'path': _api_normalized_path()})
         return _api_json_error(413, 'request_too_large', 'The upload exceeds the request size limit.')
     return error
+
+
+def _help_store_path():
+    # Separate private database, never exported by ordinary Config transport.
+    return _AUTH_DB_PATH.parent / 'help_requests.db'
+
+
+def _help_authenticated(*, admin=False):
+    principal = getattr(g, 'api_principal', {}) or {}
+    if (not _auth_enabled() or not getattr(current_user, 'is_authenticated', False)
+            or request.headers.get('Authorization')
+            or principal.get('type') not in (None, 'browser_session')):
+        return False
+    return not admin or _user_is_admin(int(current_user.get_id()))
+
+
+def _help_storage_error():
+    return jsonify(ok=False, error='Help storage is unavailable. Your request is not confirmed; retry with the same form.'), 503
+
+
+@app.get('/help')
+def help_page():
+    if not _help_authenticated():
+        return abort(403)
+    return render_template('help.html', submission_key=secrets.token_hex(16),
+                           help_admin=_user_is_admin(int(current_user.get_id())))
+
+
+@app.get('/admin/help-requests')
+def admin_help_page():
+    if not _help_authenticated(admin=True):
+        return abort(403)
+    return render_template('help_admin.html')
+
+
+@app.post('/api/help/requests')
+def api_help_submit():
+    if not _help_authenticated():
+        return jsonify(ok=False, error='A logged-in browser is required.'), 403
+    from help_requests import HelpStore, HelpError
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or set(body) != {'retry_key', 'category', 'subject', 'description'}:
+        return jsonify(ok=False, error='Supply only request type, subject, description and submission identity.'), 400
+    try:
+        item, created = HelpStore(_help_store_path()).submit(
+            int(current_user.get_id()), str(current_user.username), body['retry_key'],
+            body['category'], body['subject'], body['description'])
+    except HelpError as error:
+        return jsonify(ok=False, error=str(error)), error.status
+    except (OSError, sqlite3.Error):
+        return _help_storage_error()
+    if created:
+        log_event('help.submit', 'Saved a Help request', details={'request_id': item['id'], 'category': item['category']})
+    return jsonify(ok=True), 201 if created else 200
+
+
+@app.get('/api/admin/help-requests')
+def api_admin_help_list():
+    if not _help_authenticated(admin=True):
+        return jsonify(ok=False, error='Protected Admin membership is required.'), 403
+    from help_requests import HelpStore, HelpError
+    try:
+        offset = int(request.args.get('offset', '0'))
+        items = HelpStore(_help_store_path()).list_requests(offset=offset)
+        return jsonify(ok=True, requests=items, offset=offset)
+    except (ValueError, HelpError):
+        return jsonify(ok=False, error='Invalid intake page.'), 400
+    except (OSError, sqlite3.Error):
+        return _help_storage_error()
+
+
+@app.patch('/api/admin/help-requests/<identity>')
+def api_admin_help_triage(identity):
+    if not _help_authenticated(admin=True):
+        return jsonify(ok=False, error='Protected Admin membership is required.'), 403
+    from help_requests import HelpStore, HelpError
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or set(body) != {'status', 'revision'}:
+        return jsonify(ok=False, error='Supply status and current revision only.'), 400
+    try:
+        HelpStore(_help_store_path()).triage(identity, body['status'], body['revision'])
+    except HelpError as error:
+        return jsonify(ok=False, error=str(error)), error.status
+    except (OSError, sqlite3.Error):
+        return _help_storage_error()
+    log_event('help.triage', 'Updated a Help request', details={'request_id': identity, 'status': body['status'], 'revision': body['revision'] + 1})
+    return jsonify(ok=True)
 
 
 @app.route('/auth/ping', methods=['GET'])

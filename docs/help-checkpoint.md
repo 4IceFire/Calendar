@@ -1,0 +1,15 @@
+# Help v1 checkpoint — November 28, 2026
+
+Owner grant: message 1576097614800355399, local-only development on November 28 in Brisbane. Task t_44e27564, branch feat/help-requests, worktree /home/icefire4/apps/tdeck-help-requests-dev. Base freshly fetched remote main: b5d046eadd6edcf3951cc429fe3f3eeacd3f7bb9. No push, PR, merge, deployment, production access, live receiver setup, gateway/service restart or hardware control.
+
+Implemented: durable submit-only Help with three categories; no user history/tracking/read API; private protected-Admin intake/triage with stale-tab revisions; atomic request + two-destination outbox; separate bounded sender; per-destination receipts/backoff/uncertain outcomes; documentation at docs/help-requests.md.
+
+Fresh verification: 12 focused Python tests pass after correction of a synthetic pagination test's actor/retry-key collision. 10 browser checks pass in one final run across Chromium, Firefox, WebKit, mobile Chromium and mobile WebKit; desktop/mobile screenshots are in test-results/playwright. Inspected desktop confirmation and mobile Admin rendering; malicious text stays plain text. Actual installed Hermes adapter contract passes over signed loopback HTTP with inert destination callbacks. No real Discord/Telegram delivery claimed.
+
+Broader isolated selected regression run: 48 tests, 47 passed and one Help test failed because its seeded synthetic actor 2 used the same retry key as the later test submit. Fixed seed to unrelated actor IDs and reran all 12 Help tests successfully. This is NOT a fresh clean 48-test pass. Full repository suite was not run. The runner/log are preserved under the task workspace; retain log separately before workspace cleanup if needed.
+
+BLOCKER: required AGENTS.md update was refused by the protected-file tool approval gate (timed out without consent). No bypass or alternate-path write attempted. Operator/admin guidance is written in docs/help-requests.md, but repository-required AGENTS guidance is still outstanding. Need explicit approval through the protected-file mechanism; do not infer consent from silence or retry covertly.
+
+Release prerequisite: actual installed Hermes caches direct-delivery IDs before acknowledgement; a failed target followed by same-ID retry returns duplicate without retrying target. Sender correctly retains uncertain, never claims success. Receiver provisioning plus verified durable failure/dedup receipt semantics requires separately authorized live/Hermes work. No new repository, chat service or feature-to-board command added.
+
+Next: resolve protected AGENTS edit approval, apply its Help architecture/security/test guidance, run fresh selected regressions (network blocked, cold-import auth DB redirected, synthetic data), perform remaining source/security review and confirm notification receipt/retry semantics are adequate for candidate review. Then human review on this same card; never mark accepted/done. Any live receiver/service changes and publication require separate approval. Preserve pending branch/worktree and do not touch shared staging.

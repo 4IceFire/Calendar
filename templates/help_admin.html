@@ -1,0 +1,9 @@
+{% extends 'base.html' %}
+{% set page_title = 'Help intake' %}
+{% block content %}
+<p>Private Admin intake. Access requests never grant permissions. Only the owner can admit a feature through Billy, with separate implementation approval.</p>
+<button id="help-refresh" class="btn btn-outline-secondary mb-3">Refresh</button>
+<p id="help-admin-result" role="status" aria-live="polite"></p>
+<div id="help-requests" class="d-grid gap-3"></div>
+{% endblock %}
+{% block scripts %}<script src="{{ static_asset('help_admin.js') }}"></script>{% endblock %}
