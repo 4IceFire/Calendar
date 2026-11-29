@@ -25,6 +25,9 @@
         var card = text(root, 'article', '', 'help-request card card-body');
         text(card, 'h2', item.subject, 'h5');
         text(card, 'p', item.category + ' · ' + item.actor_name + ' · ' + item.created_at, 'small text-muted');
+        var origin = item.source ? item.source.campus + ' · ' + item.source.instance_name + ' · ' + item.source.environment + ' · Installation ' + item.source.installation_id : 'Legacy request — source not recorded';
+        var originLine = text(card, 'p', origin, 'small text-muted');
+        originLine.style.overflowWrap = 'anywhere';
         var description = text(card, 'p', item.description);
         description.style.whiteSpace = 'pre-wrap'; description.style.overflowWrap = 'anywhere';
         text(card, 'p', item.deliveries.map(function (d) {
