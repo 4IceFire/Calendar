@@ -3425,6 +3425,12 @@ def _api_policy(path: str, method: str) -> dict[str, Any] | None:
                 **({'service_tokens': False} if setup or p == '/api/props/order' else {})}
     if p.startswith('/api/config/service-tokens'):
         return {'scope': 'admin', 'pages': ('page:config',), 'service_tokens': False}
+    if p == '/api/config/help-notifications':
+        return {'pages': ['page:config'], 'scopes': [], 'service_tokens': False}
+    if p == '/api/help/requests':
+        return {'scope': 'read', 'pages': (), 'service_tokens': False}
+    if p == '/api/admin/help-requests' or p.startswith('/api/admin/help-requests/'):
+        return {'scope': 'admin', 'pages': (), 'service_tokens': False}
     if p.startswith('/api/admin/default-views/'):
         return {'scope': 'admin', 'pages': ('page:admin',), 'service_tokens': False}
     if p.startswith('/api/config/routing-presets'):
@@ -4123,6 +4129,10 @@ def _view_as_request_gate():
 @app.before_request
 def _auth_gate():
     p = request.path or ''
+    if _api_normalized_path(p) == '/api/help/requests':
+        request.max_content_length = 24576
+        if request.content_length is not None and request.content_length > 24576:
+            return _api_json_error(413, 'request_too_large', 'Help request exceeds 24576 bytes.')
     if _is_media_upload_path(p):
         # Enforce streaming multipart size before authentication/CSRF accesses
         # request.form, including bodies with no Content-Length header.
@@ -4236,7 +4246,7 @@ def _auth_gate():
     view_fn = app.view_functions.get(request.endpoint)
     page_key = getattr(view_fn, '_required_page_key', None) if view_fn else None
     any_page_keys = getattr(view_fn, '_required_any_page_keys', ()) if view_fn else ()
-    if p == '/account/password':
+    if p == '/account/password' or request.endpoint in ('help_page', 'admin_help_page'):
         return None
     if any_page_keys:
         if any(can_access(key) for key in any_page_keys):
@@ -4261,6 +4271,137 @@ def _request_entity_too_large(error):
                             details={'path': _api_normalized_path()})
         return _api_json_error(413, 'request_too_large', 'The upload exceeds the request size limit.')
     return error
+
+
+_help_configuration_lock = threading.RLock()
+
+
+def _serialize_help_configuration(function):
+    from functools import wraps
+    @wraps(function)
+    def locked(*args, **kwargs):
+        with _help_configuration_lock:
+            return function(*args, **kwargs)
+    return locked
+
+
+def _help_store_path():
+    # Separate private database, never exported by ordinary Config transport.
+    return _AUTH_DB_PATH.parent / 'help_requests.db'
+
+
+def _help_authenticated(*, admin=False):
+    principal = getattr(g, 'api_principal', {}) or {}
+    if (not _auth_enabled() or not getattr(current_user, 'is_authenticated', False)
+            or request.headers.get('Authorization')
+            or principal.get('type') not in (None, 'browser_session')):
+        return False
+    return not admin or _user_is_admin(int(current_user.get_id()))
+
+
+def _help_storage_error():
+    return jsonify(ok=False, error='Help storage is unavailable. Your request is not confirmed; retry with the same form.'), 503
+
+
+@app.route('/api/config/help-notifications', methods=['GET', 'PUT'])
+@_serialize_help_configuration
+def api_help_notification_settings():
+    if not _help_authenticated(admin=True):
+        return jsonify(ok=False, error='Protected Admin membership is required.'), 403
+    from help_requests import HelpStore, HelpError
+    from help_email import settings, save_settings, recipients
+    try:
+        store = HelpStore(_help_store_path())
+        value = (save_settings(store, _AUTH_DB_PATH, request.get_json(silent=True))
+                 if request.method == 'PUT' else settings(store, _AUTH_DB_PATH))
+        addresses, issues, groups = recipients(_AUTH_DB_PATH, value['recipient_group_id'])
+        if request.method == 'PUT':
+            log_event('help.settings', 'Updated private Help notification settings', details={'revision': value['revision']})
+        return jsonify(ok=True, settings=value, groups=groups, recipient_count=len(addresses),
+                       recipient_issues=issues, email_status='not_connected')
+    except HelpError as error:
+        return jsonify(ok=False, error=str(error)), error.status
+    except (OSError, sqlite3.Error):
+        return _help_storage_error()
+
+
+@app.get('/help')
+def help_page():
+    if not _help_authenticated():
+        return abort(403)
+    return render_template('help.html', submission_key=secrets.token_hex(16),
+                           help_admin=_user_is_admin(int(current_user.get_id())))
+
+
+@app.get('/admin/help-requests')
+def admin_help_page():
+    if not _help_authenticated(admin=True):
+        return abort(403)
+    return render_template('help_admin.html')
+
+
+@app.post('/api/help/requests')
+def api_help_submit():
+    if not _help_authenticated():
+        return jsonify(ok=False, error='A logged-in browser is required.'), 403
+    from help_requests import HelpStore, HelpError
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or set(body) != {'retry_key', 'category', 'subject', 'description'}:
+        return jsonify(ok=False, error='Supply only request type, subject, description and submission identity.'), 400
+    try:
+        from help_email import settings, recipient_snapshot
+        store = HelpStore(_help_store_path())
+        source = settings(store, _AUTH_DB_PATH)
+        source['email_recipients'] = recipient_snapshot(_AUTH_DB_PATH, source['recipient_group_id'])
+        conn = _db()
+        try:
+            actor = conn.execute('SELECT full_name FROM users WHERE id=?', (int(current_user.get_id()),)).fetchone()
+        finally:
+            conn.close()
+        item, created = store.submit(
+            int(current_user.get_id()), str(current_user.username), body['retry_key'],
+            body['category'], body['subject'], body['description'], source=source,
+            actor_full_name=str(actor['full_name'] or '') if actor else '')
+    except HelpError as error:
+        return jsonify(ok=False, error=str(error)), error.status
+    except (OSError, sqlite3.Error):
+        return _help_storage_error()
+    if created:
+        log_event('help.submit', 'Saved a Help request', details={'request_id': item['id'], 'category': item['category']})
+    return jsonify(ok=True), 201 if created else 200
+
+
+@app.get('/api/admin/help-requests')
+def api_admin_help_list():
+    if not _help_authenticated(admin=True):
+        return jsonify(ok=False, error='Protected Admin membership is required.'), 403
+    from help_requests import HelpStore, HelpError
+    try:
+        offset = int(request.args.get('offset', '0'))
+        items = HelpStore(_help_store_path()).list_requests(offset=offset)
+        return jsonify(ok=True, requests=items, offset=offset)
+    except (ValueError, HelpError):
+        return jsonify(ok=False, error='Invalid intake page.'), 400
+    except (OSError, sqlite3.Error):
+        return _help_storage_error()
+
+
+@app.patch('/api/admin/help-requests/<identity>')
+def api_admin_help_triage(identity):
+    if not _help_authenticated(admin=True):
+        return jsonify(ok=False, error='Protected Admin membership is required.'), 403
+    from help_requests import HelpStore, HelpError
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or set(body) != {'status', 'revision'}:
+        return jsonify(ok=False, error='Supply status and current revision only.'), 400
+    try:
+        HelpStore(_help_store_path()).triage(identity, body['status'], body['revision'])
+    except HelpError as error:
+        return jsonify(ok=False, error=str(error)), error.status
+    except (OSError, sqlite3.Error):
+        return _help_storage_error()
+    log_event('help.triage', 'Updated a Help request', details={'request_id': identity, 'status': body['status'], 'revision': body['revision'] + 1})
+    return jsonify(ok=True)
 
 
 @app.route('/auth/ping', methods=['GET'])
@@ -4523,7 +4664,7 @@ def _config_transport_items() -> list[dict[str, Any]]:
         _transport_file_item('videohub_presets', 'VideoHub presets', str(cfg.get('videohub_presets_file') or 'videohub_presets.json'), 'VideoHub preset routes, names, and locks.'),
         _transport_file_item('videohub_rooms', 'VideoHub rooms', 'videohub_rooms.json', 'Global VideoHub room layout, output placement, backgrounds, and input filters.'),
         _transport_file_item('home_state', 'Home dashboard state', 'home_state.json', 'Last-known Home dashboard state used by the overview page.', actual_path=_home_state_path()),
-        _transport_file_item('auth_db', 'Users database', _safe_relpath(_AUTH_DB_PATH), 'Users, groups, permissions, sessions, password hashes, and account security state.'),
+        _transport_file_item('auth_db', 'Users database', _safe_relpath(_AUTH_DB_PATH), 'Users, groups, permissions, sessions, password hashes, and account security state.', actual_path=_AUTH_DB_PATH),
         _transport_dir_item('videohub_room_images', 'VideoHub room media', 'videohub_room_images', 'Uploaded room background images and other local room media.'),
     ]
 
@@ -4583,6 +4724,7 @@ def _write_transport_item_to_zip(zf: zipfile.ZipFile, item: dict[str, Any], *, r
     path = Path(actual) if actual else _resolve_transport_path(str(item.get('path') or ''))
     if path is None or not path.exists():
         return False
+    _validate_private_import_target(str(item.get('id') or ''), path)
     rel = str(item.get('path') or path.name).replace('\\', '/').lstrip('/')
     if item.get('kind') == 'directory':
         if not path.is_dir():
@@ -4592,6 +4734,7 @@ def _write_transport_item_to_zip(zf: zipfile.ZipFile, item: dict[str, Any], *, r
             try:
                 if not child.is_file():
                     continue
+                _validate_private_import_target(str(item.get('id') or ''), child)
                 child_rel = child.relative_to(_APP_ROOT).as_posix()
                 zf.write(child, f'{root}/{child_rel}')
                 wrote = True
@@ -4637,6 +4780,17 @@ def _create_config_transport_zip(item_ids: list[str], *, reason: str) -> tuple[b
     return buf.getvalue(), list(manifest['items'])
 
 
+def _validate_private_import_target(identity, target):
+    # Item IDs never authorize arbitrary in-root writes. Protect SQLite files
+    # and journals even when another configurable file path aliases one of them.
+    target = os.path.normcase(str(target.resolve()))
+    help_path = _help_store_path().resolve()
+    auth_path = _AUTH_DB_PATH.resolve()
+    private = {os.path.normcase(str(path) + suffix) for path in (help_path, auth_path) for suffix in ('', '-wal', '-shm', '-journal')}
+    if target in private and not (identity == 'auth_db' and target == os.path.normcase(str(auth_path))):
+        raise ValueError('Config import cannot overwrite private Help/notification storage or alias the users database.')
+
+
 def _inspect_config_transport_zip(path: Path) -> dict[str, Any]:
     with zipfile.ZipFile(path, 'r') as zf:
         try:
@@ -4648,19 +4802,36 @@ def _inspect_config_transport_zip(path: Path) -> dict[str, Any]:
             raise ValueError('This is not a TDeck config export.')
         names = set(zf.namelist())
     items = []
-    for item in manifest.get('items') or []:
-        if not isinstance(item, dict):
-            continue
-        rel = str(item.get('path') or '').replace('\\', '/').lstrip('/')
-        if not rel:
-            continue
-        kind = str(item.get('kind') or 'file')
+    approved = _config_transport_item_map()
+    seen = set()
+    for supplied in manifest.get('items') or []:
+        if not isinstance(supplied, dict):
+            raise ValueError('Invalid import item.')
+        identity = str(supplied.get('id') or '')
+        canonical = approved.get(identity)
+        if canonical is None or identity in seen:
+            raise ValueError('Unknown or duplicate import item.')
+        seen.add(identity)
+        rel = str(supplied.get('path') or '')
+        kind = str(supplied.get('kind') or 'file')
+        if rel != canonical['path'] or kind != canonical['kind']:
+            raise ValueError('Import item path/kind does not match this installation.')
+        target = Path(canonical['_actual_path']) if canonical.get('_actual_path') else _resolve_transport_path(rel)
+        if target is None:
+            raise ValueError('Invalid import destination.')
+        _validate_private_import_target(identity, target)
         if kind == 'directory':
-            has_payload = any(n.startswith(f'payload/{rel.rstrip("/")}/') for n in names)
+            members = [n for n in names if n.startswith('payload/' + rel.rstrip('/') + '/') and not n.endswith('/')]
+            for member in members:
+                child = _resolve_transport_path(member[len('payload/'):])
+                if child is None:
+                    raise ValueError('Invalid directory import member.')
+                _validate_private_import_target(identity, child)
+            has_payload = bool(members)
         else:
-            has_payload = f'payload/{rel}' in names
+            has_payload = 'payload/' + rel in names
         if has_payload:
-            item = dict(item)
+            item = dict(canonical)
             item['available'] = True
             items.append(item)
     manifest['items'] = items
@@ -4749,7 +4920,7 @@ def _clear_directory_contents(path: Path) -> tuple[int, list[str]]:
 def _apply_config_transport_import(zip_path: Path, selected_ids: list[str]) -> tuple[list[dict[str, Any]], Path | None]:
     # Share the config-write lock with general/media/Props settings saves.
     # Transport restores setup, never changes the separately authorized Props mode.
-    with _media_operation_lock, _timer_mutation_lock, utils._timer_presets_lock:
+    with _media_operation_lock, _help_configuration_lock, _timer_mutation_lock, utils._timer_presets_lock:
         return _apply_config_transport_import_locked(zip_path, selected_ids)
 
 
@@ -4761,6 +4932,24 @@ def _apply_config_transport_import_locked(zip_path: Path, selected_ids: list[str
     selected = [item_map[i] for i in expanded_ids if i in item_map]
     if not selected:
         raise ValueError('Select at least one item to import.')
+
+    if any(str(item.get('id')) == 'auth_db' for item in selected):
+        if not _help_authenticated(admin=True):
+            raise ValueError('Protected Admin membership is required for users database import.')
+        # New auth IDs may refer to unrelated people. Invalidate BEFORE restore;
+        # even a partial/failed restore must never readdress private queued mail.
+        from help_requests import HelpStore
+        from help_email import settings, settings_from_connection
+        from contextlib import closing
+        help_store = HelpStore(_help_store_path())
+        settings(help_store, _AUTH_DB_PATH)
+        with closing(help_store.connect()) as help_conn, help_conn:
+            help_conn.execute('BEGIN IMMEDIATE')
+            value = settings_from_connection(help_conn)
+            value['recipient_group_id'] = None
+            value['revision'] += 1
+            help_conn.execute('UPDATE notification_settings SET value=? WHERE singleton=1', (json.dumps(value),))
+            help_conn.execute("UPDATE deliveries SET state='routing_changed',last_error='Users database restore; explicit group reselection required.' WHERE destination='email' AND state NOT IN ('delivered','uncertain','sending')")
 
     backup_path = _create_pre_import_backup(selected)
     imported: list[dict[str, Any]] = []
@@ -8846,7 +9035,7 @@ def personal_mixes_page():
 @app.route('/config')
 @require_page('page:config', 'Config')
 def config_page():
-    return render_template('config.html')
+    return render_template('config.html', help_settings_admin=_help_authenticated(admin=True))
 
 
 @app.route('/config/digico')
@@ -12699,6 +12888,8 @@ def api_config_import_apply():
     if not isinstance(selected, list):
         return jsonify({'ok': False, 'error': 'Invalid import selection.'}), 400
     selected_ids = [str(v) for v in selected if str(v or '').strip()]
+    if 'auth_db' in selected_ids and not _help_authenticated(admin=True):
+        return jsonify(ok=False, error='Protected Admin membership is required to replace notification group identities.'), 403
 
     with _CONFIG_IMPORT_UPLOAD_LOCK:
         entry = _CONFIG_IMPORT_UPLOADS.pop(token, None)
