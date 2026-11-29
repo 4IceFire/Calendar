@@ -24,6 +24,15 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def notification_payload(destination, delivery_id, item):
+    source = item.get('source')
+    if source is None and item.get('source_json'):
+        source = json.loads(item['source_json'])
+    return {'event_type': 'tdeck.help.v1', 'installation_id': source['installation_id'],
+            'request_id': item['id'], 'category': item['category'],
+            'destination': destination, 'delivery_id': delivery_id}
+
+
 def send(base_url, secret, destination, delivery_id, item):
     parsed = urllib.parse.urlsplit(base_url)
     try:
@@ -36,8 +45,15 @@ def send(base_url, secret, destination, delivery_id, item):
         return 'failed', 'Receiver secret not provisioned.'
     # Never forward free text/diagnostics/identity: prevents credentials, markup,
     # mentions and prompt injection crossing the chat boundary.
-    message = 'TDeck Help: ' + item['category'] + ' request ' + item['id'] + '. Review the private Admin intake in TDeck.'
-    raw = json.dumps({'message': message, 'delivery_id': delivery_id, 'event_type': 'tdeck.help'}, separators=(',', ':')).encode()
+    if destination not in ROUTES:
+        return 'failed', 'Unknown notification destination.'
+    if item.get('source') or item.get('source_json'):
+        payload = notification_payload(destination, delivery_id, item)
+    else:
+        # Private privileged relay -> installed deliver-only Hermes route.
+        message = item.get('_relay_message') or ('TDeck Help: ' + item['category'] + ' request ' + item['id'] + '. Review the private Admin intake in TDeck.')
+        payload = {'message': message, 'delivery_id': delivery_id, 'event_type': 'tdeck.help'}
+    raw = json.dumps(payload, separators=(',', ':')).encode()
     stamp = str(int(time.time()))
     signature = hmac.new(secret.encode(), stamp.encode() + b'.' + raw, hashlib.sha256).hexdigest()
     req = urllib.request.Request(base_url.rstrip('/') + '/webhooks/' + ROUTES[destination], data=raw, headers={
@@ -48,14 +64,23 @@ def send(base_url, secret, destination, delivery_id, item):
         with opener.open(req, timeout=3) as response:
             # Complete a size-limited receipt, including fragmented packets. The
             # enclosing sender process deadline bounds even a drip-fed body.
-            payload = json.loads(response.read(4097))
+            raw_receipt = response.read(4097)
+            if len(raw_receipt) > 4096:
+                return 'uncertain', 'Receipt exceeds byte limit.'
+            # Sized HTTPResponse.read() can return valid-looking JSON on early
+            # EOF without raising IncompleteRead. Require framing completion too.
+            if getattr(response, 'length', None) not in (None, 0):
+                return 'uncertain', 'Incomplete HTTP receipt framing; reconcile before replay.'
+            payload = json.loads(raw_receipt)
             if response.status == 200 and payload.get('status') == 'delivered' and payload.get('delivery_id') == delivery_id:
                 return 'delivered', ''
             return 'uncertain', 'Receiver did not confirm delivery; duplicate/accepted is not a delivery receipt.'
     except urllib.error.HTTPError as error:
         code = error.code
         error.close()
-        return 'failed', 'Receiver HTTP ' + str(code) + '; not acknowledged.'
+        # 5xx/duplicate may hide a completed or partially completed send. Never
+        # blindly resend through Hermes' failed-target duplicate cache.
+        return ('uncertain' if code >= 500 else 'failed'), 'Receiver HTTP ' + str(code) + '; not acknowledged.'
     except Exception:
         # Do not record exception text: URLs, secrets and platform diagnostics
         # can be present in transport exceptions. A timeout may have delivered.
@@ -68,9 +93,17 @@ def bounded_send(base_url, secret, destination, delivery_id, item):
     import subprocess
     import sys
     from pathlib import Path
+    # Project private requests down to typed chat fields before the pipe.
+    # Recipient snapshots and personal request text never leave this process.
+    if item.get('source') or item.get('source_json'):
+        source = item.get('source') or json.loads(item['source_json'])
+        item = {'id': item['id'], 'category': item['category'], 'source': {'installation_id': source['installation_id']}}
+    raw = json.dumps([base_url, secret, destination, delivery_id, item])
+    if len(raw.encode()) > 8192:
+        return 'failed', 'Local sender envelope exceeds byte limit; no send attempted.'
     try:
         child = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--send-one'],
-            input=json.dumps([base_url, secret, destination, delivery_id, item]),
+            input=raw,
             capture_output=True, text=True, timeout=8, check=True,
             **({'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}))
         state, error = json.loads(child.stdout)
@@ -81,16 +114,16 @@ def bounded_send(base_url, secret, destination, delivery_id, item):
         return 'uncertain', 'Sender deadline or process failure; delivery may have occurred. Reconcile before replay.'
 
 
-def drain_once(store, *, base_url, secrets):
+def drain_once(store, *, base_url, secrets, include_legacy=False):
     """Claim at most 20 destinations; never hold a DB lock during network I/O."""
     processed = 0
     now = time.time()
     with closing(store.connect()) as conn, conn:
-        conn.execute("UPDATE deliveries SET state='uncertain',last_error='Worker interrupted; reconcile before replay.' WHERE state='sending' AND next_attempt<?", (now,))
+        conn.execute("UPDATE deliveries SET state='uncertain',last_error='Worker interrupted; reconcile before replay.' WHERE state='sending' AND next_attempt<? AND (? OR request_id IN (SELECT id FROM requests WHERE source_json IS NOT NULL))", (now, include_legacy))
     for _ in range(20):
         with closing(store.connect()) as conn, conn:
             conn.execute('BEGIN IMMEDIATE')
-            row = conn.execute("SELECT d.*,r.category,r.id FROM deliveries d JOIN requests r ON r.id=d.request_id WHERE d.state IN ('pending','failed') AND d.next_attempt<=? ORDER BY r.created_at,d.destination LIMIT 1", (time.time(),)).fetchone()
+            row = conn.execute("SELECT d.*,r.category,r.id,r.source_json FROM deliveries d JOIN requests r ON r.id=d.request_id WHERE d.destination IN ('discord','telegram') AND (r.source_json IS NOT NULL OR ?) AND d.state IN ('pending','failed') AND d.next_attempt<=? ORDER BY r.created_at,d.destination LIMIT 1", (include_legacy, time.time())).fetchone()
             if row is None:
                 break
             item = dict(row)
@@ -107,7 +140,10 @@ def main():
     import sys
     if sys.argv[1:] == ['--send-one']:
         # Internal pipe protocol, not an HTTP endpoint or client input surface.
-        print(json.dumps(send(*json.loads(sys.stdin.read(8192)))))
+        raw = sys.stdin.read(8193)
+        if len(raw.encode()) > 8192:
+            raise ValueError('Sender envelope exceeds byte limit')
+        print(json.dumps(send(*json.loads(raw))))
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--database', required=True, help='Private help_requests.db path; never auth.db')

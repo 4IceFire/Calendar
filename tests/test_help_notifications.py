@@ -14,7 +14,7 @@ from help_requests import HelpStore
 
 
 class NotificationTests(unittest.TestCase):
-    def test_partial_failure_retry_does_not_replay_acknowledged_destination(self):
+    def test_ambiguous_partial_failure_does_not_replay_either_destination(self):
         import help_notifications
         receipts = []
         fail = {'telegram': True}
@@ -38,18 +38,17 @@ class NotificationTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as root:
                 store = HelpStore(Path(root) / 'help.db')
                 store.submit(2, '@everyone', 'a' * 32, 'problem', 'token=SECRET', 'password=SECRET')
-                options = {'base_url': f'http://127.0.0.1:{server.server_port}', 'secrets': {'discord': 'fixture-secret', 'telegram': 'fixture-secret'}}
+                options = {'base_url': f'http://127.0.0.1:{server.server_port}', 'secrets': {'discord': 'fixture-secret', 'telegram': 'fixture-secret'}, 'include_legacy': True}
                 help_notifications.drain_once(store, **options)
                 states = {d['destination']: d['state'] for d in store.list_requests()[0]['deliveries']}
-                self.assertEqual(states, {'discord': 'delivered', 'telegram': 'failed'})
+                self.assertEqual(states, {'discord': 'delivered', 'telegram': 'uncertain'})
                 fail['telegram'] = False
                 with closing(store.connect()) as conn, conn: conn.execute('UPDATE deliveries SET next_attempt=0')
                 help_notifications.drain_once(store, **options)
-                self.assertEqual([r[0] for r in receipts], ['discord', 'telegram', 'telegram'])
-                self.assertEqual(receipts[1][2], receipts[2][2])
+                self.assertEqual([r[0] for r in receipts], ['discord', 'telegram'])
                 self.assertNotIn('SECRET', json.dumps(receipts))
                 self.assertNotIn('@everyone', json.dumps(receipts))
-                self.assertTrue(all(d['state'] == 'delivered' for d in store.list_requests()[0]['deliveries']))
+                self.assertEqual({d['destination']: d['state'] for d in store.list_requests()[0]['deliveries']}, states)
         finally:
             server.shutdown(); server.server_close(); thread.join(2)
 
@@ -71,8 +70,28 @@ class NotificationTests(unittest.TestCase):
             store.submit(2, 'operator', 'a' * 32, 'access', 'A', 'B')
             with closing(store.connect()) as conn, conn:
                 conn.execute("UPDATE deliveries SET state='sending',next_attempt=0")
-            self.assertEqual(help_notifications.drain_once(store, base_url='', secrets={}), 0)
+            self.assertEqual(help_notifications.drain_once(store, base_url='', secrets={}, include_legacy=True), 0)
             self.assertTrue(all(d['state'] == 'uncertain' for d in store.list_requests()[0]['deliveries']))
+
+    def test_truncated_http_framing_is_not_a_delivered_receipt(self):
+        import help_notifications
+        class Receiver(BaseHTTPRequestHandler):
+            def log_message(self, format, *args): pass
+            def do_POST(self):
+                body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                raw=json.dumps({'status':'delivered','delivery_id':body['delivery_id']}).encode()
+                self.send_response(200)
+                self.send_header('Content-Length',str(len(raw)+50))
+                self.end_headers()
+                self.wfile.write(raw)
+                self.close_connection=True
+        server=ThreadingHTTPServer(('127.0.0.1',0),Receiver)
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        try:
+            state,_=help_notifications.bounded_send(f'http://127.0.0.1:{server.server_port}','synthetic','discord','framing-delivery',{'id':'a'*32,'category':'problem'})
+            self.assertEqual(state,'uncertain')
+        finally:
+            server.shutdown();server.server_close();thread.join(2)
 
     def test_fragmented_receipt_is_read_completely_before_acknowledging(self):
         import help_notifications

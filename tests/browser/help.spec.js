@@ -24,6 +24,8 @@ test('submit-only Help confirms durable save and Admin safely triages', async ({
   await expect(page.locator('.help-request img, .help-request script')).toHaveCount(0);
   await expect(page.locator('.help-request')).toContainText('operator');
   await expect(page.locator('.help-request')).toContainText('pending');
+  await expect(page.locator('.help-request')).toContainText('Unconfigured campus');
+  await expect(page.locator('.help-request')).toContainText('not_connected');
   await page.getByLabel('Status', { exact: true }).selectOption('in_progress');
   await expect(page.getByRole('status')).toHaveText('Saved.');
   await page.reload();

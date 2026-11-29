@@ -826,6 +826,21 @@ Run the OSC codec, desk-simulator integration and protected web API tests with:
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
+For Help notifications/email, use the project Flask test interpreter with
+`python tests/run_help_isolated.py`. This selected regression runner redirects
+cold-import auth storage, uses private temporary data/cwd and blocks hardware and
+non-loopback network. Browser fixture:
+`PYTHONPATH=.:tests python tests/help_ui_harness.py --ready-file <private-scratch>/help-ready.json`.
+Require its `/__help_fixture__/health` marker, set `TDECK_BASE_URL` to that loopback
+URL, then run `npx playwright test tests/browser/help.spec.js tests/browser/help_settings.spec.js --workers=1`
+across all five projects. `tests/help_mail_sink_fixture.py --output <private-scratch>/mail-sink`
+produces marked synthetic real `.eml` files only, never sends mail.
+`tests/help_hermes_contract.py --hermes-source <installed-source>` exercises the actual
+installed receiver using inert callbacks (requires its Hermes/aiohttp interpreter).
+See `docs/help-requests.md` for private Config/group/identity ownership, durable
+notify-only transport and separately approved live activation/IT prerequisites.
+Neither fixture/browser passes nor a sink capture mean live chat/email delivery.
+
 For Personal Mixes regressions without checkout-auth changes or real hardware:
 
 ```sh

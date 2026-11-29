@@ -22,11 +22,13 @@ def main():
             from test_help_api import HelpApiTests, webui as web
             fixture = HelpApiTests()
             fixture.setUp()
-            allowed = {'static', 'help_page', 'admin_help_page', 'api_help_submit', 'api_admin_help_list', 'api_admin_help_triage', 'auth_ping', 'auth_touch'}
+            fixture.execute("INSERT INTO group_pages(group_id,page_key) VALUES(3,'page:config')")
+            fixture.execute("UPDATE users SET email='synthetic-admin@example.test',full_name='Synthetic administrator' WHERE id=1")
+            allowed = {'static', 'help_page', 'admin_help_page', 'api_help_submit', 'api_admin_help_list', 'api_admin_help_triage', 'auth_ping', 'auth_touch', 'config_page', 'api_help_notification_settings', 'api_get_config'}
             def blocked(**kwargs):
                 return web.jsonify(ok=False, error='Disabled in Help fixture'), 404
             for name in list(web.app.view_functions):
-                if name not in allowed and not name.startswith(('api_v1__api_help', 'api_v1__api_admin_help')):
+                if name not in allowed and not name.startswith(('api_v1__api_help', 'api_v1__api_admin_help', 'api_v1__api_help_notification')):
                     web.app.view_functions[name] = blocked
             def gate():
                 if web.request.path == '/__help_fixture__/health':
@@ -46,6 +48,7 @@ def main():
                     with closing(store.connect()) as conn, conn:
                         conn.execute('DELETE FROM deliveries')
                         conn.execute('DELETE FROM requests')
+                        conn.execute('DROP TABLE IF EXISTS notification_settings')
                     with web._api_rate_lock:
                         web._api_rate_events.clear()
                     return web.jsonify(ok=True)

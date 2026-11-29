@@ -37,13 +37,21 @@ class HelpStore:
                     attempts INTEGER NOT NULL DEFAULT 0, next_attempt REAL NOT NULL DEFAULT 0,
                     last_error TEXT NOT NULL DEFAULT '', PRIMARY KEY(request_id,destination));
             ''')
+            conn.execute('BEGIN IMMEDIATE')
+            # Additive migration only: never infer origin or enqueue legacy email.
+            columns = {r[1] for r in conn.execute('PRAGMA table_info(requests)')}
+            if 'source_json' not in columns:
+                conn.execute("ALTER TABLE requests ADD COLUMN source_json TEXT")
+            if 'actor_full_name' not in columns:
+                conn.execute("ALTER TABLE requests ADD COLUMN actor_full_name TEXT NOT NULL DEFAULT ''")
+            conn.commit()
 
     def connect(self):
         conn = sqlite3.connect(self.path, timeout=3)
         conn.row_factory = sqlite3.Row
         return conn
 
-    def submit(self, actor_id, actor_name, retry_key, category, subject, description):
+    def submit(self, actor_id, actor_name, retry_key, category, subject, description, *, source=None, actor_full_name=''):
         import re
         if not isinstance(retry_key, str) or not re.fullmatch(r'[a-f0-9]{32}', retry_key):
             raise HelpError('Invalid submission identity.')
@@ -67,10 +75,15 @@ class HelpStore:
             if conn.execute('SELECT COUNT(*) FROM requests WHERE actor_id=? AND created_at>?', (actor_id, cutoff)).fetchone()[0] >= 10:
                 raise HelpError('Too many requests. Try again in an hour.', 429)
             identity = uuid.uuid4().hex
-            conn.execute('INSERT INTO requests(id,actor_id,actor_name,retry_key,category,subject,description,created_at) VALUES(?,?,?,?,?,?,?,?)',
-                         (identity, actor_id, actor_name, retry_key, category, subject, description, now))
+            import json
+            conn.execute('INSERT INTO requests(id,actor_id,actor_name,retry_key,category,subject,description,created_at,source_json,actor_full_name) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                         (identity, actor_id, actor_name, retry_key, category, subject, description, now,
+                          json.dumps(source) if source else None, actor_full_name))
             conn.executemany('INSERT INTO deliveries(request_id,destination,delivery_id) VALUES(?,?,?)',
-                             [(identity, target, identity + '-' + target) for target in DESTINATIONS])
+                             [(identity, target, (source['installation_id'] + '.' if source else '') + identity + '-' + target) for target in DESTINATIONS])
+            if source:
+                conn.execute("INSERT INTO deliveries(request_id,destination,delivery_id,state,last_error) VALUES(?,?,?,'not_connected','Email provider not connected; pending IT setup.')",
+                             (identity, 'email', source['installation_id'] + '.' + identity + '-email'))
             return dict(conn.execute('SELECT * FROM requests WHERE id=?', (identity,)).fetchone()), True
 
     def triage(self, identity, status, revision):
@@ -87,5 +100,7 @@ class HelpStore:
         with closing(self.connect()) as conn:
             result = [dict(row) for row in conn.execute('SELECT * FROM requests ORDER BY created_at DESC,id DESC LIMIT 100 OFFSET ?', (offset,))]
             for item in result:
+                import json
+                item['source'] = json.loads(item.pop('source_json')) if item.get('source_json') else None
                 item['deliveries'] = [dict(row) for row in conn.execute('SELECT * FROM deliveries WHERE request_id=? ORDER BY destination', (item['id'],))]
             return result

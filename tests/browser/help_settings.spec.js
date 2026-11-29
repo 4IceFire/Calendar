@@ -1,0 +1,50 @@
+const {test, expect} = require('@playwright/test');
+
+test.beforeEach(async ({page, request}) => {
+  const health = await request.get('/__help_fixture__/health');
+  expect((await health.json()).fixture).toBe('tdeck-help-ui');
+  expect((await request.post('/__help_fixture__/reset')).ok()).toBeTruthy();
+  await page.request.get('/__help_fixture__/login?uid=1');
+});
+
+test('protected Config saves group and labels; stale tab preserves its draft', async ({page, context}, info) => {
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto('/config');
+  await page.locator('#help-notification-settings summary').click();
+  await expect(page.locator('#help-settings-save')).toBeEnabled();
+  await expect(page.getByLabel('Email recipient group')).toHaveValue('1');
+  await expect(page.locator('#help-recipient-status')).toContainText('1 eligible');
+  const identity = await page.locator('#help-installation-id').innerText();
+  const stale = await context.newPage();
+  await stale.goto('/config');
+  await stale.locator('#help-notification-settings summary').click();
+  await expect(stale.locator('#help-settings-save')).toBeEnabled();
+  await page.getByLabel('Campus name').fill('Synthetic campus');
+  await page.getByLabel('Instance display name').fill('Synthetic Dev');
+  await page.getByLabel('Environment label').fill('Dev');
+  await page.getByLabel('Private Admin URL', {exact:true}).fill('https://private.invalid/admin/help-requests');
+  await page.getByRole('button', {name:'Save notification settings', exact:true}).click();
+  await expect(page.locator('#help-settings-status')).toContainText('settings saved');
+  await stale.getByLabel('Campus name').fill('Stale draft');
+  await stale.getByRole('button',{name:'Save notification settings',exact:true}).click();
+  await expect(stale.locator('#help-settings-status')).toContainText('changed');
+  await expect(stale.getByLabel('Campus name')).toHaveValue('Stale draft');
+  await expect(stale.locator('#help-settings-save')).toBeDisabled();
+  await stale.close();
+  await page.reload();
+  await page.locator('#help-notification-settings summary').click();
+  await expect(page.getByLabel('Campus name')).toHaveValue('Synthetic campus');
+  await expect(page.locator('#help-installation-id')).toHaveText(identity);
+  await expect(page.locator('#help-settings-status')).toContainText('not connected');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBeTruthy();
+  await page.screenshot({path:info.outputPath('config-email.png'),fullPage:true});
+  await page.setViewportSize({width:320,height:800});
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBeTruthy();
+  await page.screenshot({path:info.outputPath('config-email-320.png'),fullPage:true});
+  await page.request.get('/__help_fixture__/login?uid=3');
+  await page.goto('/config');
+  await expect(page.locator('#help-notification-settings')).toHaveCount(0);
+  expect((await page.request.get('/api/config/help-notifications')).status()).toBe(403);
+  expect(errors).toEqual([]);
+});
