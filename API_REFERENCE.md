@@ -847,8 +847,8 @@ These are console faders/mutes, **not personal-monitor sends**. The existing
 Personal Mixes API and saved Companion actions are unchanged. Requires the matching
 TDeck dLive-strip implementation; older apps return 404/denied for these new actions.
 
-Only authenticated Bearer **service tokens** with `dlive_control` (or existing
-privileged `admin` / `*`) can call these endpoints. `read` and `digico` do not grant
+Only authenticated Bearer **service tokens** with `dlive_control` (or wildcard
+`*`) can call these endpoints. `admin` alone, `read` and `digico` do not grant
 strip reads or writes. Browser sessions (including Admin), scheduler, legacy
 anonymous access and authentication-disabled mode are denied. No browser permission
 is added. Existing request limits, per-principal write rate limits, token expiry,
