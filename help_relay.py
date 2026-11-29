@@ -144,7 +144,8 @@ def verify_upstream_route(route, destination):
             or route.get('deliver_only') is not True or route.get('mirror_to_session', False)
             or route.get('signature') != 'generic' or route.get('prompt') != '{message}'
             or route.get('deliver_extra') != {'chat_id': TARGETS[destination]}
-            or any(route.get(key) for key in ('script', 'filters', 'coalesce', 'profile', 'cron_job', 'skills'))):
+            or route.get('profile') not in (None, '', 'default')
+            or any(route.get(key) for key in ('script', 'filters', 'coalesce', 'cron_job', 'skills'))):
         raise ValueError('Upstream route is not the approved fixed notify-only target.')
 
 
