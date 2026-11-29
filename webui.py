@@ -7993,6 +7993,33 @@ def _active_media_job():
     return peek_atem_media_job() or {}
 
 
+class _MixerPanConfirmation:
+    """Private typed continuation; never constructed from request data.
+
+    begin_pan has completed the actual single F0 dispatch while authorization and
+    the provider/config snapshot were locked. Only this captured client's bounded
+    readback wait escapes that lock; provider close cancels its session ticket.
+    """
+    def __init__(self, client, ticket, aux, channel):
+        self.client, self.ticket = client, ticket
+        self.aux, self.channel = aux, channel
+
+    def finish(self):
+        try:
+            value = self.client.finish_pan(self.ticket)
+        except Exception as exc:
+            log_event('personal_mix.control.failed',
+                      f'Failed AUX {self.aux} channel {self.channel} pan',
+                      status='failure', target_type='digico_aux', target_id=str(self.aux),
+                      details={'aux': self.aux, 'channel': self.channel, 'field': 'pan'})
+            return jsonify(ok=False, error=str(exc)), 503
+        log_event('digico.mix.pan', f'Observed AUX {self.aux} channel {self.channel} pan',
+                  source='web', status='success', target_type='digico_aux', target_id=str(self.aux),
+                  details={'aux': self.aux, 'channel': self.channel, 'field': 'pan',
+                           'value': value, 'confirmation': 'observed'})
+        return jsonify(ok=True, value=value, confirmed=True)
+
+
 def _serialize_configuration(fn):
     """Serialize full-config writes and provider-scoped mixer operations.
 
@@ -8000,11 +8027,16 @@ def _serialize_configuration(fn):
     configuration, unrelated integration setup retains its existing busy policy.
     Mixer operations hold it from authorization through cached reads/commands so
     a provider switch cannot replace the client or reinterpret its AUX scope.
+    Pan's typed continuation releases it only AFTER actual single F0 dispatch;
+    observed feedback waiting must not block cached reads or provider shutdown.
     """
     @wraps(fn)
     def wrapped(*args, **kwargs):
         with _media_operation_lock:
-            return fn(*args, **kwargs)
+            result = fn(*args, **kwargs)
+        if isinstance(result, _MixerPanConfirmation):
+            return result.finish()
+        return result
     return wrapped
 
 
@@ -10905,7 +10937,8 @@ def api_digico_aux_state(aux_number: int):
         except Exception:
             known_revision_number = None
         current_revision = int(status.get('revision', 0) or 0)
-        if known_revision_number is not None and known_revision_number == current_revision:
+        if (known_revision_number is not None and known_revision_number == current_revision
+                and not status.get('capabilities', {}).get('pan')):
             return jsonify({
                 'ok': True,
                 'unchanged': True,
@@ -10976,6 +11009,9 @@ def api_digico_channel_control(aux_number: int, channel_number: int, field: str)
         if field == 'level':
             value = client.set_level(aux_number, channel_number, float(data['value']))
         elif field == 'pan':
+            if callable(getattr(client, 'begin_pan', None)):
+                ticket = client.begin_pan(aux_number, channel_number, float(data['value']))
+                return _MixerPanConfirmation(client, ticket, aux_number, channel_number)
             value = client.set_pan(aux_number, channel_number, float(data['value']))
         else:
             raw = data['value']
@@ -10988,7 +11024,7 @@ def api_digico_channel_control(aux_number: int, channel_number: int, field: str)
             else:
                 return jsonify({'ok': False, 'error': 'On/off value must be boolean'}), 400
             value = client.set_send_on(aux_number, channel_number, enabled)
-        if bool(data.get('final', False)):
+        if bool(data.get('final', False)) or (field == 'pan' and client.status().get('provider') == 'dlive'):
             log_event(
                 f'digico.mix.{field}',
                 f"Submitted AUX {aux_number} channel {channel_number} {field}",
@@ -10997,9 +11033,14 @@ def api_digico_channel_control(aux_number: int, channel_number: int, field: str)
             )
         response = {'ok': True, 'value': value}
         if client.status().get('provider') == 'dlive':
-            response['confirmed'] = False
+            response['confirmed'] = field == 'pan'
         return jsonify(response)
     except (ValueError, TypeError) as exc:
+        if field == 'pan':
+            log_event('digico.mix.pan', f'Refused AUX {aux_number} channel {channel_number} pan',
+                      status='failure', target_type='digico_aux', target_id=str(aux_number),
+                      details={'aux': aux_number, 'channel': channel_number, 'field': 'pan',
+                               'reason': str(exc)[:200]})
         return jsonify({'ok': False, 'error': str(exc)}), 400
     except Exception as exc:
         log_event('personal_mix.control.failed', f'Failed AUX {aux_number} channel {channel_number} {field}',

@@ -51,7 +51,12 @@
     row._mixOriginal = item;
     input(row, 'Enabled', 'enabled', item.enabled, 'checkbox');
     input(row, aux ? 'AUX ordinal' : 'Input number', aux ? 'bus' : 'channel', aux ? item.bus : item.channel, 'number');
-    if (aux) input(row, 'Stereo', 'stereo', !!item.stereo, 'checkbox');
+    if (aux) {
+      input(row, 'Stereo', 'stereo', !!item.stereo, 'checkbox');
+      input(row, 'Commissioned internal pan slot (0–62; blank disables)', 'pan_bus_slot', item.pan_bus_slot, 'number');
+      const slot = row.querySelector('[data-key="pan_bus_slot"]');
+      slot.min = '0'; slot.max = '62';
+    }
     input(row, 'Label', 'label', item.label);
     if (aux) input(row, 'Group', 'group', item.group);
     if (aux) input(row, 'Colour', 'colour', item.colour || '#3478f6', 'color');
@@ -76,6 +81,7 @@
     return Array.from(target.querySelectorAll('[data-mapping]')).map((row, index) => {
       const item = {order: index + 1};
       for (const field of row.querySelectorAll('[data-key]')) {
+        if (field.dataset.key === 'pan_bus_slot' && field.value === '') { item.pan_bus_slot = null; continue; }
         item[field.dataset.key] = field.type === 'checkbox' ? field.checked : (field.type === 'number' ? Number(field.value) : field.value.trim());
       }
       if (aux) item.channel = (item.stereo ? 2000 : 1000) + item.bus;
@@ -90,6 +96,8 @@
       saved = config;
       provider.value = config.personal_mix_provider || 'digico';
       byId('dlive-enabled').checked = !!config.dlive_enabled;
+      byId('dlive-pan-enabled').checked = !!config.dlive_pan_enabled;
+      byId('dlive-pan-port').value = config.dlive_pan_port || 51321;
       byId('dlive-ip').value = config.dlive_ip || '';
       byId('dlive-port').value = config.dlive_port || 51325;
       byId('dlive-midi-channel').value = config.dlive_midi_channel || 1;
@@ -101,7 +109,8 @@
       toggle();
     },
     collect() {
-      return {personal_mix_provider: provider.value, dlive_enabled: byId('dlive-enabled').checked,
+      return {dlive_pan_enabled: byId('dlive-pan-enabled').checked, dlive_pan_port: Number(byId('dlive-pan-port').value),
+        personal_mix_provider: provider.value, dlive_enabled: byId('dlive-enabled').checked,
         dlive_ip: byId('dlive-ip').value.trim(), dlive_port: Number(byId('dlive-port').value),
         dlive_midi_channel: Number(byId('dlive-midi-channel').value),
         dlive_auxes: collect(auxes, true), dlive_channels: collect(inputs, false),

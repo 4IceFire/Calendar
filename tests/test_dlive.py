@@ -27,6 +27,8 @@ class Desk:
         self.messages = []
         self.connections = []
         self.level = 107
+        self.levels = {}
+        self.send_levels = {}
         self.accept_writes = True
         self.respond = True
         self.thread = threading.Thread(target=self.run, daemon=True)
@@ -67,7 +69,7 @@ class Desk:
                             continue
                         if body[:4] == bytes.fromhex('03 05 0f 0d'):
                             # base channel 4, input 1 -> stereo Aux 2 on N+2.
-                            reply = HEADER + bytes([body[0], 13, body[4], body[5], body[6], self.level, 247])
+                            reply = HEADER + bytes([body[0], 13, body[4], body[5], body[6], self.send_levels.get((body[4] + 1, body[6]), self.levels.get(body[4] + 1, self.level)), 247])
                             conn.sendall(reply[:4])
                             conn.sendall(reply[4:])
                         elif body[:2] == bytes.fromhex('03 0d'):

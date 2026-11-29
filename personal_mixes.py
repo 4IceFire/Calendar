@@ -9,7 +9,7 @@ from digico import close_digico_client, get_digico_client_from_config
 from dlive import DLiveMixerClient
 
 DEFAULTS = dict(personal_mix_provider='digico', dlive_enabled=False, dlive_ip='',
-                dlive_port=51325, dlive_midi_channel=1, dlive_request_interval=.025,
+                dlive_port=51325, dlive_midi_channel=1, dlive_pan_enabled=False, dlive_pan_port=51321, dlive_request_interval=.025,
                 dlive_retry_interval=1., dlive_stale_after=10., dlive_auxes=[], dlive_channels=[],
                 dlive_channel_organization=None, digico_channel_organization=None)
 CONFIG_KEYS = tuple(DEFAULTS)
@@ -30,12 +30,14 @@ def validate_config(raw):
     cfg = dict(DEFAULTS, **copy.deepcopy(raw))
     if cfg['personal_mix_provider'] not in ('digico', 'dlive'):
         raise ValueError('Choose DiGiCo or dLive')
+    if type(cfg['dlive_pan_enabled']) is not bool:
+        raise ValueError('dlive_pan_enabled must be boolean')
     if type(cfg['dlive_enabled']) is not bool:
         raise ValueError('dlive_enabled must be boolean')
     host = cfg['dlive_ip']
     if not isinstance(host, str) or len(host) > 253 or any(c.isspace() or ord(c) < 32 for c in host):
         raise ValueError('dLive host must be a hostname or IP without whitespace')
-    for key, low, high in [('dlive_port', 1, 65535), ('dlive_midi_channel', 1, 12)]:
+    for key, low, high in [('dlive_pan_port', 1, 65535), ('dlive_port', 1, 65535), ('dlive_midi_channel', 1, 12)]:
         value = cfg[key]
         if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
             raise ValueError(f'{key} must be an integer from {low} to {high}')
@@ -50,6 +52,7 @@ def validate_config(raw):
         if not isinstance(items, list) or len(items) > maximum:
             raise ValueError(f'{key} must be a list with at most {maximum} entries')
         seen = set()
+        pan_slots = set()
         normalized = []
         for item in items:
             if not isinstance(item, dict):
@@ -67,6 +70,14 @@ def validate_config(raw):
                 if number != (2000 if stereo else 1000) + bus:
                     raise ValueError('dLive AUX IDs must be 1000 + mono bus or 2000 + stereo bus; SD9 grants are not migrated')
                 cleaned.update(bus=bus, stereo=stereo)
+                if 'pan_bus_slot' in item and item['pan_bus_slot'] is not None:
+                    slot = item['pan_bus_slot']
+                    if not stereo or type(slot) is not int or not 0 <= slot <= 62:
+                        raise ValueError('pan_bus_slot requires stereo AUX and internal slot 0–62')
+                    if {slot, slot + 1} & pan_slots:
+                        raise ValueError('Stereo AUX pan slot pairs overlap')
+                    pan_slots.update((slot, slot + 1))
+                    cleaned['pan_bus_slot'] = slot
             elif not 1 <= number <= 128:
                 raise ValueError('dLive input channels must be 1–128')
             enabled = item.get('enabled', True)
