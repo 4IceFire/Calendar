@@ -14,12 +14,14 @@ existing SD9 setup, IDs, OSC relay and operational HTTP routes are retained.
 | AUX master fader and master mute | Read in AUX state; explicit scoped API writes only (no added performer controls) |
 | Desk input/AUX names | Read-only requests for mapped resources; friendly manual labels take precedence |
 | Automatic bus inventory / show topology | Not supported by this public MIDI protocol path; explicit manual mapping required |
-| Per-send mute, stereo-send pan, input meters | Unavailable, not emulated with input mutes, routing reassignment or guessed packets |
+| Stereo AUX send pan | Experimental opt-in AH-Net transport; explicit internal slot and fresh independent identity gates required; see [stereo AUX pan](DLIVE_STEREO_AUX_PAN.md) |
+| Per-send mute, input meters | Unavailable, not emulated with input mutes, routing reassignment or guessed packets |
 | ME-1 remote mixing | Not implemented; ME-1 remains a separate personal audio mixer, not a dLive AUX |
 | TLS/profile authentication | Not implemented; TLS ports are rejected and never silently downgraded |
 
 The performer page preserves its AUX picker and group tabs. Unsupported per-send
-mute/pan controls and meter placeholders are omitted, not replaced with whole-input
+mute controls and meter placeholders are omitted; pan is omitted by default and
+only enabled by the separately commissioned experimental transport, not replaced with whole-input
 mutes or fabricated signal values. The routine capability banner is not shown. A
 stale or not-yet-observed dLive fader is disabled rather than displayed as a
 fresh zero. Device-reported observations are not proof of physical headphone
@@ -276,7 +278,9 @@ form error redirect before any group fields change. Legacy clients omitting the
 marker remain supported, with the existing server-side resource guards intact.
 Operational mixer reads and controls hold that same configuration lock from
 provider-scoped authorization through client selection, route validation and
-command submission. A concurrent provider change therefore cannot turn an All
+actual command dispatch. Experimental pan confirmation waits outside that lock on
+a captured client/session ticket, so reads and provider shutdown do not wait for
+missing feedback. A concurrent provider change therefore cannot turn an All
 grant for one desk into access to a restricted AUX on the other. Cached read
 responses and bounded command submission remain unchanged; background network
 provisioning does not hold this operational boundary.
@@ -285,11 +289,14 @@ provisioning does not hold this operational boundary.
   unchanged presentation fields and status. API filters AUXes by group grants.
 - GET `aux/<id>/state`: input levels plus `observedAt` and `stale`; `master`
   includes level/mute and individual observation timestamps. Unknown/stale
-  fields are null. Revision-only polling remains available.
+  fields are null. Revision-only polling remains available when experimental pan is off;
+  pan-enabled state always includes independently fresh per-field pan metadata.
 - POST `aux/<id>/channel/<input>/level`: existing `{value, final}` shape;
   response value is quantized but is **not** an observation.
-- POST `aux/<id>/channel/<input>/pan` or `/on`: unsupported on dLive, rejected
-  without a wire command.
+- POST `aux/<id>/channel/<input>/pan`: disabled by default; experimental mapped
+  stereo AUX pan returns success only after matching fresh device readback. See
+  [stereo AUX pan commissioning and API](DLIVE_STEREO_AUX_PAN.md).
+- POST `aux/<id>/channel/<input>/on`: unsupported on dLive, rejected without a wire command.
 - POST `aux/<id>/master/level`: `{ "value": -12 }`.
 - POST `aux/<id>/master/mute`: `{ "value": true }` (true means AUX master
   muted, not the input channel and not a single personal send).

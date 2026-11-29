@@ -43,6 +43,7 @@
     activeControls: new Set(),
     controlSends: new Map(),
     lastRevision: null,
+    mutationGeneration: 0,
     lastMeterRevision: null,
     errorSince: 0,
   };
@@ -221,6 +222,15 @@
     const change = entry.queued;
     entry.queued = null;
     entry.inFlight = true;
+    state.mutationGeneration += 1;
+    if (change.field === 'pan' && state.config && state.config.provider === 'dlive' && state.selectedAux && Number(state.selectedAux.channel) === change.aux) {
+      const controls = state.channelControls.get(change.channel);
+      if (controls && controls.pan) {
+        controls.pan.input.disabled = true;
+        controls.pan.value.textContent = 'Pending…';
+        if (controls.pan.readiness) controls.pan.readiness.textContent = 'Pan pending observed confirmation';
+      }
+    }
     entry.lastSentAt = Date.now();
     try {
       await getJson(`/api/digico/aux/${change.aux}/channel/${change.channel}/${change.field}`, {
@@ -229,15 +239,20 @@
         body: JSON.stringify({value: change.value, final: change.final}),
       });
     } catch (error) {
+      if (change.field === 'pan' && state.config && state.config.provider === 'dlive') entry.queued = null;
       showNotice(error.message || 'Could not send the mix change.', 'danger');
     } finally {
       entry.inFlight = false;
+      state.mutationGeneration += 1;
+      if (change.field === 'pan') pollAuxState();
       if (entry.queued) scheduleControlSend(key, !!entry.queued.final);
     }
   }
 
   function sendControl(channel, field, rawValue, final) {
     if (!state.selectedAux) return;
+    // Experimental pan sends only deliberate final changes, never drag previews.
+    if (field === 'pan' && state.config && state.config.provider === 'dlive' && !final) return;
     const key = `${state.selectedAux.channel}:${channel}:${field}`;
     const entry = controlSendState(key);
     entry.queued = {
@@ -302,7 +317,15 @@
       value.textContent = 'Awaiting desk';
     }
     control.append(label, input);
-    return {element: control, input, value};
+    let readiness = null;
+    if (field === 'pan' && state.config && state.config.provider === 'dlive') {
+      readiness = document.createElement('small');
+      readiness.className = 'digico-pan-readiness';
+      readiness.setAttribute('role', 'status');
+      readiness.textContent = 'L / C / R — awaiting verified AUX identity';
+      control.appendChild(readiness);
+    }
+    return {element: control, input, value, readiness, expiresAt: 0};
   }
 
   function updateSendToggle(control, sendOn) {
@@ -525,6 +548,17 @@
         controls.level.input.value = dbToSlider(channel.level);
         updateSliderVisual(controls.level.input, controls.level.value, 'level');
       }
+      if (controls.pan && state.config && state.config.provider === 'dlive') {
+        const pending = state.controlSends.get(`${state.selectedAux.channel}:${channel.channel}:pan`);
+        const busy = !!(pending && (pending.inFlight || pending.queued));
+        controls.pan.input.disabled = busy || channel.panAvailable !== true || channel.pan == null || channel.panStale === true;
+        controls.pan.input.title = channel.panReadiness || 'Pan unavailable';
+        controls.pan.expiresAt = performance.now() + Math.max(0, Math.min(1000, Number(channel.panFreshForMs || 0) - Number(channel.panAgeMs || 0)));
+        if (controls.pan.readiness) controls.pan.readiness.textContent = channel.panLastError || (busy || channel.panPending ? 'Pan pending observed confirmation' : channel.panReadiness);
+        if (busy || channel.panPending) controls.pan.value.textContent = 'Pending…';
+        else if (channel.pan == null) controls.pan.value.textContent = 'Unavailable';
+        if (busy) continue;
+      }
       if (controls.pan && channel.pan !== null && !state.activeControls.has(`${channel.channel}:pan`)) {
         controls.pan.input.value = Number(channel.pan);
         updateSliderVisual(controls.pan.input, controls.pan.value, 'pan');
@@ -575,10 +609,11 @@
     if (state.pollBusy || !state.selectedAux || document.hidden) return;
     const selectedAux = Number(state.selectedAux.channel);
     state.pollBusy = true;
+    const generation = state.mutationGeneration;
     try {
       const revisionQuery = Number.isFinite(state.lastRevision) ? `?revision=${encodeURIComponent(state.lastRevision)}` : '';
       const payload = await getJson(`/api/digico/aux/${selectedAux}/state${revisionQuery}`);
-      if (!state.selectedAux || Number(state.selectedAux.channel) !== selectedAux) return;
+      if (!state.selectedAux || Number(state.selectedAux.channel) !== selectedAux || generation !== state.mutationGeneration) return;
       if (payload.unchanged) {
         setConnection(payload.status || {});
         updateStatusNotice(payload.status || {});
@@ -651,6 +686,15 @@
 
   loadConfig(false);
   window.setInterval(pollAuxState, 750);
+  window.setInterval(() => {
+    if (!state.config || state.config.provider !== 'dlive') return;
+    for (const controls of state.channelControls.values()) {
+      if (controls.pan && performance.now() >= controls.pan.expiresAt) {
+        controls.pan.input.disabled = true;
+        if (controls.pan.readiness) controls.pan.readiness.textContent = 'Awaiting fresh verified pan feedback';
+      }
+    }
+  }, 200);
   window.setInterval(pollInputMeters, INPUT_METER_POLL_MS);
   window.setInterval(() => loadConfig(false), 30000);
 })();

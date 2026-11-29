@@ -20,8 +20,10 @@ sys.path[:0] = [str(ROOT), str(ROOT / 'tests')]
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--ready-file', required=True)
+    parser.add_argument('--pan', action='store_true')
     args = parser.parse_args()
     original_connect = socket.socket.connect
+    original_sendto = socket.socket.sendto
     original_db = sqlite3.connect
     checkout = ROOT / 'auth.db'
     before = checkout.stat() if checkout.exists() else None
@@ -31,12 +33,16 @@ def main():
             if not isinstance(address, tuple) or not ipaddress.ip_address(address[0]).is_loopback:
                 raise RuntimeError('Non-loopback hardware blocked in dLive fixture')
             return original_connect(sock, address)
+        def sendto(sock, data, *args):
+            if not ipaddress.ip_address(args[-1][0]).is_loopback:
+                raise RuntimeError('Non-loopback UDP blocked in dLive fixture')
+            return original_sendto(sock, data, *args)
         def db(database, *args, **kwargs):
             if str(database) == str(checkout):
                 database = str(Path(directory) / 'cold-auth.db')
             return original_db(database, *args, **kwargs)
         with (patch('socket.socket.connect', connect),
-              patch('socket.socket.sendto', side_effect=RuntimeError('UDP hardware blocked')),
+              patch('socket.socket.sendto', sendto),
               patch('requests.sessions.Session.request', side_effect=RuntimeError('HTTP hardware blocked'))):
             with patch('sqlite3.connect', db), patch.object(threading.Thread, 'start'):
                 import test_videohub_ignore
@@ -54,6 +60,13 @@ def main():
             fixture.cfg['dlive_auxes'].append(dict(channel=1001, bus=1, stereo=False, label='Mono IEM'))
             fixture.cfg['dlive_channels'] = [dict(channel=n, label=f'Input {n}', group=group) for n, group in
                                              [(1, 'Vocals'), (2, ''), (3, 'Band'), (4, '')]]
+            pan = None
+            if args.pan:
+                from pan_desk import PanDesk
+                pan = PanDesk()
+                desk.levels = {1: 47, 2: 87}
+                fixture.cfg.update(dlive_pan_enabled=True, dlive_pan_port=pan.port)
+                fixture.cfg['dlive_auxes'][0]['pan_bus_slot'] = 32
             initial = copy.deepcopy(fixture.cfg)
             web._set_group_pages(2, ['page:digico_mixer'])
             web._set_group_digico_allowed_auxes(2, ['2002'])
@@ -86,7 +99,7 @@ def main():
                     finally:
                         conn.close()
                     return web.jsonify(fixture='tdeck-dlive', isolated=True, messages=[m.hex() for m in desk.messages],
-                                       config=fixture.cfg, grants=grants, checkout_db_unchanged=(checkout.stat() if checkout.exists() else None) == before)
+                                       config=fixture.cfg, grants=grants, pan_writes=[m.hex() for m in pan.writes] if pan else [], checkout_db_unchanged=(checkout.stat() if checkout.exists() else None) == before)
                 if path == prefix + 'reset' and web.request.method == 'POST':
                     personal_mixes.close_client()
                     fixture.cfg.clear()
@@ -94,6 +107,12 @@ def main():
                     web._set_group_pages(2, ['page:digico_mixer'])
                     web._set_group_digico_allowed_auxes(2, ['2002'])
                     desk.messages.clear()
+                    if pan:
+                        pan.writes.clear()
+                        pan.values.clear()
+                        pan.respond = True
+                        pan.accept_writes = True
+                        pan.ambiguous = False
                     desk.level = 107
                     return web.jsonify(ok=True)
                 if path == prefix + 'grants' and web.request.method == 'POST':
@@ -104,6 +123,13 @@ def main():
                     web.session.clear()
                     web.session.update(_user_id=str(uid), _fresh=True, _auth_session_id=f'fixture-{uid}',
                                        _last_activity=int(time.time()), _csrf='dlive-csrf')
+                    return web.jsonify(ok=True)
+                if path == prefix + 'pan-feedback' and pan and web.request.method == 'POST':
+                    data = web.request.get_json()
+                    pan.values[0x1b90] = data.get('value', 74)
+                    pan.accept_writes = data.get('accept', True)
+                    pan.respond = data.get('respond', True)
+                    pan.ambiguous = data.get('ambiguous', False)
                     return web.jsonify(ok=True)
                 if path == prefix + 'feedback' and web.request.method == 'POST':
                     desk.level = 87
@@ -119,6 +145,8 @@ def main():
                 server.server_close()
                 personal_mixes.close_client()
                 desk.close()
+                if pan:
+                    pan.close()
                 fixture.doCleanups()
 
 
