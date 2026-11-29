@@ -29,6 +29,7 @@ SERVICE_TOKEN_SCOPES = (
     "ccb",
     "pixie",
     "digico",
+    "dlive_control",
     "calendar",
     "config",
     "admin",

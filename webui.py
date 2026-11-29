@@ -3467,6 +3467,8 @@ def _api_policy(path: str, method: str) -> dict[str, Any] | None:
         return {'scope': 'pixie', 'pages': ('page:config',)}
     if p.startswith('/api/pixie/'):
         return {'scope': 'pixie', 'pages': ('page:pixie_controls',)}
+    if re.fullmatch(r'/api/dlive/strips/[^/]+/\d+/(?:state|level|mute)', p):
+        return {'scope': 'dlive_control', 'pages': (), 'automation_only': True}
     if p.startswith('/api/digico/setup') or p in ('/api/digico/restart', '/api/digico/discover'):
         return {'scope': 'digico', 'pages': ('page:config',), 'service_tokens': False}
     if p.startswith('/api/digico/'):
@@ -3505,7 +3507,7 @@ def _api_policy(path: str, method: str) -> dict[str, Any] | None:
 def _api_scheduler_path_denied(path: str) -> bool:
     """Keep scheduled actions out of credential and setup administration."""
     p = _api_normalized_path(path)
-    if p.startswith(('/api/admin/', '/api/config', '/api/companion-surfaces-config', '/api/activity-log', '/api/automation/')):
+    if p.startswith(('/api/admin/', '/api/config', '/api/companion-surfaces-config', '/api/activity-log', '/api/automation/', '/api/dlive/')):
         return True
     if p == '/api/client-errors':
         return True
@@ -16984,6 +16986,9 @@ def _get_props_service():
     return _props_routes.get_props_service(sys.modules[__name__])
 
 _props_routes.register(sys.modules[__name__])
+
+import dlive_routes as _dlive_routes
+_dlive_routes.register(sys.modules[__name__])
 
 _register_api_v1_aliases()
 

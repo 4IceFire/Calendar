@@ -1,7 +1,8 @@
 """A&H dLive MIDI/TCP provider for the existing Personal Mixes contract.
 
 Wire reference: dLive MIDI Over TCP/IP Protocol V2.0 pp1-2 and reference
-chart (also V1.9). No audio, scene, preamp or whole-input controls.
+chart (also V1.9). No audio, scene or preamp controls. Personal sends and
+explicitly authorized console-strip controls share one MIDI transport.
 Only received reports are observations; socket writes never populate values.
 Optional experimental AH-Net AUX pan lives in dlive_pan.py; MIDI levels are unchanged.
 """
@@ -86,6 +87,7 @@ class DLiveMixerClient:
         self.revision = 1
         self.observed = {}
         self.master = {}
+        self.strips = {}  # Only received strip reports; never command echoes.
         self.nrpn = {}
         self.names = {}
         self.pending = deque()
@@ -143,6 +145,73 @@ class DLiveMixerClient:
             sock.close()
         if self.thread and self.thread is not threading.current_thread():
             self.thread.join(3)
+
+    # Deliberately bounded console strips, not sends or arbitrary MIDI.
+    STRIP_TYPES = {'input': (0, 0, 128), 'mono_aux': (2, 0, 62),
+                   'stereo_aux': (2, 64, 31), 'main': (4, 48, 6),
+                   'dca': (4, 54, 24)}
+
+    def _strip_address(self, kind, number):
+        if not isinstance(kind, str) or kind not in self.STRIP_TYPES:
+            raise ValueError('Unsupported strip type')
+        offset, first, count = self.STRIP_TYPES[kind]
+        if type(number) is not int or not 1 <= number <= count:
+            raise ValueError(f'{kind} number must be an integer from 1 to {count}')
+        return self.base + offset, first + number - 1
+
+    def strip_state(self, kind, number):
+        dest, note = self._strip_address(kind, number)
+        key = ('strip', kind, number)
+        with self.lock:
+            self.last_request[key] = time.monotonic()
+            self.read_queries[key] = tuple(HEADER + bytes(body) + b'\xf7' for body in
+                                          ([dest, 5, 11, 23, note], [dest, 5, 9, note]))
+            if key not in self.demand_order:
+                self.demand_order.append(key)
+            result = dict(type=kind, number=number, connected=bool(self.sock),
+                          freshnessSeconds=self.stale_after)
+            for field in ('level', 'mute'):
+                value, stamp, tick = self.strips.get((dest, note, field), (None, None, None))
+                fresh = bool(self.sock and tick is not None and time.monotonic() - tick <= self.stale_after)
+                result[field] = value if fresh else None
+                result[field + 'ObservedAt'] = stamp if fresh else None
+                result[field + 'AgeSeconds'] = max(0, time.monotonic() - tick) if fresh else None
+            return result
+
+    def _write_strip(self, kind, number, field, value):
+        dest, note = self._strip_address(kind, number)
+        with self.lock, self.send_lock:
+            if not self.sock or self.stop.is_set():
+                raise ConnectionError('dLive disconnected; command was not queued')
+            if field == 'mute' and value == 'toggle':
+                _, _, tick = self.strips.get((dest, note, field), (None, None, None))
+                if tick is None or time.monotonic() - tick > self.stale_after:
+                    raise ValueError('Fresh observed mute required for toggle; read state first')
+                value = not self.strips[(dest, note, field)][0]
+            if field == 'level':
+                message = bytes([0xb0 | dest, 99, note, 0xb0 | dest, 98, 23, 0xb0 | dest, 6, value])
+                requested = decode_level(value)
+            else:
+                message = bytes([0x90 | dest, note, 127 if value else 63, 0x90 | dest, note, 0])
+                requested = value
+            # Invalidate BEFORE the uncertain send. No retry/replay, even on error.
+            self.strips.pop((dest, note, field), None)
+            for aux in self.auxes:
+                if self._destination(aux) == (dest, note):
+                    self.master.pop((aux['channel'], field), None)
+            self.sock.sendall(message)
+            self.strip_state(kind, number)
+            return requested
+
+    def set_strip_level(self, kind, number, db):
+        if type(db) not in (int, float) or not -150 <= db <= 10:
+            raise ValueError('Level must be a finite JSON number from -150 to +10 dB')
+        return self._write_strip(kind, number, 'level', encode_level(db))
+
+    def set_strip_mute(self, kind, number, value):
+        if type(value) is not bool and value != 'toggle':
+            raise ValueError('Mute must be boolean or toggle')
+        return self._write_strip(kind, number, 'mute', value)
 
     def _aux(self, number):
         return next((a for a in self.auxes if a['channel'] == number), None)
@@ -225,6 +294,7 @@ class DLiveMixerClient:
                     self.last_received = 0
                     self.observed.clear()
                     self.master.clear()
+                    self.strips.clear()
                     self.nrpn.clear()
                     self._expired.clear()
                     self.read_cursor.clear()
@@ -301,6 +371,11 @@ class DLiveMixerClient:
                     if value == 0:
                         return
                     note, field, value = control, 'mute', value >= 64
+                if any(key[0] == 'strip' and self._strip_address(key[1], key[2]) == (destination, note)
+                       for key in self.read_queries if isinstance(key, tuple)):
+                    self.strips[(destination, note, field)] = (value, time.time(), time.monotonic())
+                    self.last_received = time.time()
+                    self.revision += 1
                 aux = next((a for a in self.auxes if self._destination(a) == (destination, note)), None)
                 if aux:
                     self.master[(aux['channel'], field)] = (value, time.time())
@@ -378,6 +453,9 @@ class DLiveMixerClient:
         with self.lock, self.send_lock:
             if not self.sock or self.stop.is_set():
                 raise ConnectionError('dLive disconnected; command was not queued')
+            dest, note = self._destination(self._aux(aux))
+            field = 'level' if message[0] & 0xf0 == 0xb0 else 'mute'
+            self.strips.pop((dest, note, field), None)
             self.sock.sendall(message)
             self.last_request.pop(aux, None)
             self.request_aux_state(aux)
