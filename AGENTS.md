@@ -346,6 +346,12 @@ This repo contains TDeck, a Python app for scheduling service cues, controlling 
   - These permissions only block pointer/touch/keyboard interaction in TDeck's iframe UI. They do not secure Companion directly if a user opens Companion outside TDeck.
 - Viewing a surface is controlled by the containing page's normal page permission. The surface click check should not be used as a view permission.
 
+## dLive Companion console strips
+- `dlive_routes.py` registers token-only `/api[/v1]/dlive/strips/<type>/<number>/{state,level,mute}` before v1 alias registration. Dedicated `dlive_control` scope plus normalized `allowed_paths` protects both target/operation; do not reuse `digico` personal-monitor authority, allow `read` alone, or add implicit browser/scheduler/auth-disabled access.
+- `dlive.py` reuses the shared Personal Mixes client for bounded input, mono/stereo AUX master, main and DCA fader/mute controls. Cache only received reports with independent monotonic freshness; invalidate the changed field before uncertain sends. Toggle requires fresh mute under the write lock. No queued controls/replay, discovery mutations or new console UI.
+- See `API_REFERENCE.md` and `docs/dlive-companion-controls.md` for protocol evidence, quantization/firmware caveats and setup. Physical commissioning is not established by loopback tests.
+- Cold-import-safe combined runner: `TMPDIR=<private-scratch> python tests/run_dlive_isolated.py` includes console controls, stereo pan and their shared-client/scope regressions; run `python tests/run_dlive_isolated.py test_api_security test_api_token_management` for central auth regressions. Use the project test interpreter; never run webui fixtures against checkout auth/config or hardware. Cross-language fixture/test lives in the separate module repo and needs `TDECK_APP_REPO` and `TDECK_APP_PYTHON` explicitly.
+
 ## DiGiCo Personal Mixes
 - `digico.py` owns the one process-wide UDP socket, OSC codec, desk discovery/cache, heartbeat and optional external-device relay.
 - DiGiCo can send address-only OSC packets without a type-tag string; the decoder must continue accepting these packets.

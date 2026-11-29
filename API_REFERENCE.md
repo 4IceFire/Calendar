@@ -270,8 +270,9 @@ server-side capability policy.
   state API is authenticated; it is no longer a silently broken public shell.
 
 Available token scopes are `read`, `timers`, `videohub`, `tvs`, `atem`,
-`propresenter`, `props`, `ccb`, `pixie`, `digico`, `calendar`, `config`, and `admin`.
-`read` permits read-only calls across resource APIs; a resource scope permits
+`propresenter`, `props`, `ccb`, `pixie`, `digico`, `dlive_control`, `calendar`, `config`, and `admin`.
+`read` permits read-only calls across ordinary resource APIs (not token-only
+`dlive_control` strip reads or full Routing Preset automation); a resource scope permits
 that resource's reads and writes. Avoid `*` unless a tightly constrained
 internal automation genuinely spans every capability.
 
@@ -839,6 +840,62 @@ Unlike legacy Companion-facing APIs, every DiGiCo endpoint enforces login and pa
 - **POST** `/api/digico/restart` (Config page permission)
 - **POST** `/api/digico/discover` (Config page permission)
 - **GET** `/api/digico_status`
+
+## dLive console strip controls (Companion 0.7.0)
+
+These are console faders/mutes, **not personal-monitor sends**. The existing
+Personal Mixes API and saved Companion actions are unchanged. Requires the matching
+TDeck dLive-strip implementation; older apps return 404/denied for these new actions.
+
+Only authenticated Bearer **service tokens** with `dlive_control` (or wildcard
+`*`) can call these endpoints. `admin` alone, `read` and `digico` do not grant
+strip reads or writes. Browser sessions (including Admin), scheduler, legacy
+anonymous access and authentication-disabled mode are denied. No browser permission
+is added. Existing request limits, per-principal write rate limits, token expiry,
+revocation, activity attribution and `allowed_paths` constraints apply.
+
+- `GET /api/v1/dlive/strips/<type>/<number>/state`
+- `POST /api/v1/dlive/strips/<type>/<number>/level` — exact JSON `{ "value": -12 }`
+- `POST /api/v1/dlive/strips/<type>/<number>/mute` — exact JSON
+  `{ "value": true }`, `{ "value": false }` or `{ "value": "toggle" }`
+- Unversioned `/api/dlive/...` aliases have the same contract. Token path constraints
+  use the normalized **unversioned** path; e.g. `GET /api/dlive/strips/input/1/state`
+  and `POST /api/dlive/strips/input/1/mute`. Restrict both target and operation with
+  exact paths; omit unwanted operations. Do not grant broad wildcards unintentionally.
+
+Supported types (numbers are **1-based logical desk ordinals**, not surface bank
+positions): `input` 1–128, `mono_aux` 1–62, `stereo_aux` 1–31, `main` 1–6,
+`dca` 1–24. These are protocol maxima, not topology discovery; confirm the desk's
+actual configured bus types/ordinals before use. Whole-input mute affects the
+whole input; AUX mute affects its master. No send-mute substitution, matrix/group/FX,
+scene, routing, preamp or EQ controls are added.
+
+Levels must be finite JSON numbers in -150..+10 dB. -150 is off; low values collapse
+to MIDI 0 (off). Existing dLive 7-bit law is `floor((dB+54)*127/64)` clamped 0..127;
+reported nonzero values decode as `LV*64/127-54`, zero as -150. Rounding means the
+observed value may differ from the requested decimal. The vendor reference chart
+and formula differ at some steps (notably +5); the established formula is retained,
+not a newly invented curve. See `docs/dlive-companion-controls.md`.
+
+State returns `{type, number, connected, freshnessSeconds, level, mute,
+levelObservedAt, muteObservedAt, levelAgeSeconds, muteAgeSeconds}`. Values are
+**received desk reports only**; unknown/stale/disconnected fields and their fresh
+timestamps/ages are null. Socket connectivity alone is not field freshness. Reads
+renew a bounded demand lease on the existing shared read worker; no per-request
+socket or write is created. First read may be unknown until asynchronous feedback.
+Toggle rejects (409) without fresh observed mute, rechecked under the transport
+write lock. Disconnected/uncertain writes return 503; no buffering or replay.
+Success returns `{ok:true, requested:<quantized dB or boolean>, confirmed:false}`:
+it means bytes sent, **not physical confirmation**. A subsequent observed report
+may confirm a value but does not prove audio output or causal command receipt.
+
+Configure and explicitly enable the existing dLive provider in protected Personal
+Mixes setup. It continues to require explicit input/AUX mappings. Plain MixRack
+TCP 51325 is the default (Surface 51328 is documented by V2.0). The existing client
+does **not** implement TLS/user-profile authentication: 51327/51329 and TLS settings
+remain rejected, never silently downgraded. Secure the desk network and protect
+Companion/TDeck tokens. No connection or mutation is triggered merely by importing
+or installing the module; explicit controls require separately authorized setup.
 
 ## System / Status
 
