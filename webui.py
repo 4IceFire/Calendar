@@ -3221,7 +3221,9 @@ def _validate_csrf() -> bool:
         # without parsing an untrusted multipart body first; retain form-token
         # support for callers that do not send the header.
         header = request.headers.get('X-CSRF-Token')
-        if _is_media_upload_path(request.path) and header is not None:
+        if (_api_normalized_path(request.path) == '/api/digico/setup/show-layout'
+                or (_is_media_upload_path(request.path) and header is not None)):
+            # Raw show uploads NEVER admit form tokens, including absent headers.
             sent = header
         else:
             sent = request.form.get('_csrf') or header
@@ -3671,6 +3673,8 @@ def _api_same_origin_request() -> bool:
 
 def _api_request_within_size_limit(path: str) -> tuple[bool, int]:
     cfg = _auth_cfg()
+    if path == '/api/digico/setup/show-layout':
+        return (request.content_length is None or request.content_length <= 16*1024*1024), 16*1024*1024
     upload = path.startswith('/api/config/import/') or path.endswith('/background') or _is_media_upload_path(path)
     key = 'api_upload_max_request_bytes' if upload else 'api_max_request_bytes'
     default_limit = 64 * 1024 * 1024 if upload else 2 * 1024 * 1024
@@ -4927,7 +4931,7 @@ def _apply_config_transport_import(zip_path: Path, selected_ids: list[str]) -> t
 
 
 def _apply_config_transport_import_locked(zip_path: Path, selected_ids: list[str]) -> tuple[list[dict[str, Any]], Path | None]:
-    global _pixie_configuration_revision
+    global _pixie_configuration_revision, _dlive_layout_revision
     manifest = _inspect_config_transport_zip(zip_path)
     item_map = {str(item.get('id')): item for item in manifest.get('items') or [] if isinstance(item, dict)}
     expanded_ids = _expand_config_transport_selection(selected_ids, item_map)
@@ -5004,12 +5008,14 @@ def _apply_config_transport_import_locked(zip_path: Path, selected_ids: list[str
                     from personal_mixes import validate_config, close_client
                     restored['personal_mix_provider'] = utils.get_config().get('personal_mix_provider', 'digico')
                     restored['dlive_enabled'] = False
+                    restored['dlive_show_layout'] = None  # ZIP restore never grants layout authority
                     restored = validate_config(restored)
                     close_client()
                     restored.pop('propresenter_props_use_macros', None)
                     for key in utils.RETIRED_TIMER_CONFIG_KEYS:
                         restored.pop(key, None)
                     _pixie_configuration_revision += 1
+                    _dlive_layout_revision += 1
                     target.write_text(json.dumps(restored, ensure_ascii=False), encoding='utf-8')
                 else:
                     with zf.open(member) as src, target.open('wb') as dst:
@@ -7904,6 +7910,7 @@ _media_operation_lock = threading.RLock()
 # Local Pixie saves/imports supersede in-flight cloud results, including ABA
 # saves that leave identical values. Access only under _media_operation_lock.
 _pixie_configuration_revision = 0
+_dlive_layout_revision = 0  # Protected by _media_operation_lock; includes equal/ABA intent.
 _media_upload_slot = threading.BoundedSemaphore(1)
 _media_upload_rate_lock = threading.Lock()
 _media_upload_rate_events: dict[str, deque[float]] = {}
@@ -10778,9 +10785,100 @@ def _digico_clean_external_devices(value) -> list[dict]:
     return out
 
 
+def _dlive_layout_access_error():
+    # current_user caches group membership for the request. Uploads may outlive
+    # permission/session changes, so consult fresh DB authority at BOTH gates.
+    try:
+        uid = int(current_user.get_id())
+        row = _user_record(uid)
+        valid = (not _api_request_is_automation_principal() and _auth_enabled()
+                 and getattr(current_user, 'is_authenticated', False) and row
+                 and int(row['is_active'] or 0) and not int(row['is_locked'] or 0)
+                 and not int(row['force_password_change'] or 0)
+                 and _user_allows_page(uid, 'page:config') and _touch_current_user_session())
+        if session.get('_view_as'):
+            valid = (valid and _view_as_admin_record() is not None
+                     and int(row['session_version'] or 0) == int(session['_view_as']['target_version']))
+        if valid:
+            return None
+    except Exception:
+        pass
+    return jsonify(ok=False, error='Authorized Config browser session required'), 403
+
+
+def _dlive_layout_identity(cfg):
+    from personal_mixes import DEFAULTS
+    # An unrelated inactive-desk save may materialize an absent default (e.g.
+    # layout=None). That is not a relevant change or accepted dLive intent.
+    return copy.deepcopy({key: cfg.get(key, default) for key, default in DEFAULTS.items()
+                          if key == 'personal_mix_provider' or key.startswith('dlive_')})
+
+
+def _commit_dlive_layout(parsed, admission=None):
+    """Caller holds the shared lock; parsed contains metadata, NEVER archives."""
+    global _dlive_layout_revision
+    from dlive_show import binding, derive_mappings
+    from personal_mixes import validate_config
+    denied = _dlive_layout_access_error()
+    if denied is not None:
+        return denied
+    cfg = copy.deepcopy(utils.get_config())
+    if admission is not None and admission != (_dlive_layout_revision, _dlive_layout_identity(cfg)):
+        return jsonify(ok=False, error='Show upload superseded; reimport the show layout'), 409
+    cfg['dlive_show_layout'] = dict(parsed, binding=binding(cfg)) if parsed is not None else None
+    derive_mappings(cfg)
+    validate_config(cfg)  # Do not rewrite unrelated presentation/provider fields.
+    _dlive_layout_revision += 1
+    utils.save_config(cfg)
+    utils.reload_config(force=True)
+    if _close_digico_client is not None:
+        _close_digico_client()
+    # No client creation, discovery or actuator I/O on import/revoke.
+    log_event('dlive.layout.revoke' if parsed is None else 'dlive.layout.import',
+              'Revoked show layout proof' if parsed is None else 'Imported offline show layout; live checks still required',
+              source='web', status='success', target_type='integration', target_id='dlive')
+    return jsonify(ok=True, layout=cfg.get('dlive_show_layout'))
+
+
+@app.route('/api/digico/setup/show-layout', methods=['POST', 'DELETE'])
+def api_dlive_show_layout():
+    # Raw body acquisition and archive decompression must never hold the shared
+    # provider lock. Only admission and the fresh merge/persist are serialized.
+    try:
+        from dlive_show import parse_show
+        with _media_operation_lock:
+            denied = _dlive_layout_access_error()
+            if denied is not None:
+                return denied
+            if request.method == 'DELETE':
+                return _commit_dlive_layout(None)  # Revoke remains one atomic transaction.
+            if request.mimetype not in ('application/gzip', 'application/x-gzip', 'application/octet-stream'):
+                return jsonify(ok=False, error='Send a raw gzip archive, not a form or multipart upload'), 415
+            admission = (_dlive_layout_revision, _dlive_layout_identity(utils.get_config()))
+
+        # Unknown-length / input_terminated streams may return partial reads.
+        # Bound actual bytes, not just Content-Length, and never parse form/files.
+        limit = 16 * 1024 * 1024
+        chunks, size = bytearray(), 0
+        while True:
+            chunk = request.stream.read(min(64 * 1024, limit + 1 - size))
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > limit:
+                return jsonify(ok=False, error='Show upload exceeds 16 MiB'), 413
+            chunks.extend(chunk)
+        parsed = parse_show(bytes(chunks))
+        with _media_operation_lock:
+            return _commit_dlive_layout(parsed, admission)
+    except ValueError as exc:
+        return jsonify(ok=False, error=str(exc)), 400
+
+
 @app.route('/api/digico/setup', methods=['GET', 'POST'])
 @_serialize_configuration
 def api_digico_setup():
+    global _dlive_layout_revision
     denied = _digico_api_guard(config_only=True)
     if denied is not None:
         return denied
@@ -10795,7 +10893,12 @@ def api_digico_setup():
             from personal_mixes import validate_config
             if any(_personal_mix_protected_key(key) and key not in _DIGICO_CONFIG_KEYS for key in data):
                 raise ValueError('Unknown Personal Mixes setting; TLS authentication is unsupported')
+            if 'dlive_show_layout' in data and data['dlive_show_layout'] != old_cfg.get('dlive_show_layout'):
+                raise ValueError('Use the dedicated show import/revoke controls to change layout authority')
             cfg.update({key: data[key] for key in _PERSONAL_MIX_CONFIG_KEYS if key in data})
+            from dlive_show import binding
+            if binding(cfg) != binding(old_cfg):
+                cfg['dlive_show_layout'] = None
             cfg['digico_enabled'] = bool(data.get('digico_enabled', cfg.get('digico_enabled', False)))
             cfg['digico_ip'] = str(data.get('digico_ip', cfg.get('digico_ip', '')) or '').strip()[:253]
             cfg['digico_port'] = int(_digico_clean_number(data.get('digico_port', cfg.get('digico_port', 9000)), 9000, 1, 65535, integer=True))
@@ -10814,11 +10917,13 @@ def api_digico_setup():
             # Validation covers both desks; a save of one must not materialize
             # defaults or normalize the inactive desk's untouched configuration.
             for key in _PERSONAL_MIX_CONFIG_KEYS:
-                if key not in data:
+                if key not in data and key != 'dlive_show_layout' and not (key == 'dlive_auxes' and cfg.get('dlive_show_layout')):
                     if key in old_cfg:
                         cfg[key] = copy.deepcopy(old_cfg[key])
                     else:
                         cfg.pop(key, None)
+            if any(key == 'personal_mix_provider' or key.startswith('dlive_') for key in data):
+                _dlive_layout_revision += 1  # Accepted intent, including equal/ABA writes.
             utils.save_config(cfg)
             utils.reload_config(force=True)
             if _close_digico_client is not None:

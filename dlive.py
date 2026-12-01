@@ -90,6 +90,8 @@ class DLiveMixerClient:
         self.strips = {}  # Only received strip reports; never command echoes.
         self.nrpn = {}
         self.names = {}
+        self.name_observations = {}
+        self.name_epoch = 0
         self.pending = deque()
         self.pending_set = set()
         self.last_request = {}
@@ -136,6 +138,8 @@ class DLiveMixerClient:
         with self.lock:
             sock = self.sock
             self.sock = None
+            self.name_observations.clear()
+            self.name_epoch += 1
             self.revision += 1
         if sock:
             try:
@@ -226,11 +230,18 @@ class DLiveMixerClient:
                 self.pending.append(message)
                 self.pending_set.add(message)
 
-    def request_aux_state(self, number):
+    def request_aux_state(self, number, *, _anchor_read=False):
         with self.lock:
             aux = self._aux(number)
             if not aux or not aux.get('enabled', True):
                 raise KeyError('AUX not found')
+            if not _anchor_read and self.pan_transport and self.config.get('dlive_show_layout') and aux.get('stereo'):
+                # One shared bounded lease, renewed ONLY by real target demand.
+                # Internal read-only candidate leases never recursively renew one
+                # another; no data or control grants are exposed to the requester.
+                for other in self.auxes:
+                    if other['channel'] != number and other.get('stereo') and other.get('enabled', True):
+                        self.request_aux_state(other['channel'], _anchor_read=True)
             now = time.monotonic()
             self.last_request[number] = now
             if number not in self.read_queries:
@@ -293,6 +304,8 @@ class DLiveMixerClient:
                         self.pan_transport.midi_changed()
                     self.last_received = 0
                     self.observed.clear()
+                    self.name_observations.clear()
+                    self.name_epoch += 1
                     self.master.clear()
                     self.strips.clear()
                     self.nrpn.clear()
@@ -316,6 +329,11 @@ class DLiveMixerClient:
                         # The protocol has no invented ping/ACK. Get a mapped
                         # input name so a quiet healthy desk remains connected.
                         self._query([self.base, 1, self.channels[0]['channel'] - 1])
+                        if self.pan_transport and self.config.get('dlive_show_layout'):
+                            for aux in self.auxes:
+                                if aux.get('stereo') and aux.get('enabled', True):
+                                    dest, note = self._destination(aux)
+                                    self._query([dest, 1, note])
                         last_heartbeat = now
                     with self.lock:
                         if now - last_send >= self.spacing:
@@ -349,6 +367,8 @@ class DLiveMixerClient:
                 with self.lock:
                     if self.sock is sock:
                         self.sock = None
+                        self.name_observations.clear()
+                        self.name_epoch += 1
                         if self.pan_transport:
                             self.pan_transport.midi_changed()
                         self.revision += 1
@@ -395,7 +415,18 @@ class DLiveMixerClient:
                 else:
                     return
             elif len(body) >= 3 and body[1] == 2:
-                self.names[(body[0], body[2])] = body[3:].decode('ascii', errors='replace')[:80]
+                if not self.sock or self.stop.is_set():
+                    return  # Late replies must not mint disconnected name authority.
+                address = (body[0], body[2])
+                raw_name = body[3:].rstrip(b'\0')
+                name = raw_name.decode('ascii') if all(32 <= b <= 126 for b in raw_name) else None
+                previous = self.name_observations.get(address)
+                if previous is None or previous[0] != name or previous[2] is not self.sock:
+                    self.name_epoch += 1
+                    if self.pan_transport:
+                        self.pan_transport.names_changed()
+                self.name_observations[address] = (name, time.monotonic(), self.sock)
+                self.names[address] = name or ''
             else:
                 return
             self.last_received = time.time()

@@ -998,7 +998,7 @@ function _renderConfigGroups(cfg) {
     'personal_mix_provider',
     'dlive_channel_organization', 'digico_channel_organization',
     'dlive_enabled', 'dlive_ip', 'dlive_port', 'dlive_midi_channel',
-    'dlive_pan_enabled', 'dlive_pan_port',
+    'dlive_show_layout', 'dlive_pan_enabled', 'dlive_pan_port',
     'dlive_request_interval', 'dlive_retry_interval', 'dlive_stale_after',
     'dlive_auxes', 'dlive_channels',
     'digico_enabled',

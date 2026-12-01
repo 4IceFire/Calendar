@@ -53,9 +53,16 @@
     input(row, aux ? 'AUX ordinal' : 'Input number', aux ? 'bus' : 'channel', aux ? item.bus : item.channel, 'number');
     if (aux) {
       input(row, 'Stereo', 'stereo', !!item.stereo, 'checkbox');
-      input(row, 'Commissioned internal pan slot (0–62; blank disables)', 'pan_bus_slot', item.pan_bus_slot, 'number');
+      const imported = !!saved.dlive_show_layout && !!item.stereo;
+      const holder = imported ? row : document.createElement('details');
+      if (!imported) {
+        const summary = document.createElement('summary'); summary.textContent = 'Advanced pan mapping';
+        holder.appendChild(summary); row.appendChild(holder);
+      }
+      input(holder, imported ? 'Imported internal pan slot (read-only)' : 'Manual internal pan slot (0–62; blank disables)', 'pan_bus_slot', item.pan_bus_slot, 'number');
       const slot = row.querySelector('[data-key="pan_bus_slot"]');
       slot.min = '0'; slot.max = '62';
+      slot.readOnly = imported;
     }
     input(row, 'Label', 'label', item.label);
     if (aux) input(row, 'Group', 'group', item.group);
@@ -94,6 +101,11 @@
   window.TDeckDLiveSetup = {
     render(config) {
       saved = config;
+      const layout = config.dlive_show_layout;
+      byId('dlive-layout-status').textContent = layout ?
+        'Imported model-based layout with live checks required. ' + layout.names.length + ' stereo AUXes; only existing configured rows mapped. Not a current MixConfig getter.' :
+        'No imported layout. Direct two-reference identity only; manual addresses are under Advanced.';
+      byId('dlive-show-revoke').disabled = !layout;
       provider.value = config.personal_mix_provider || 'digico';
       byId('dlive-enabled').checked = !!config.dlive_enabled;
       byId('dlive-pan-enabled').checked = !!config.dlive_pan_enabled;
@@ -117,6 +129,30 @@
         dlive_channel_organization: inputs._mixOrganization.organization()};
     },
   };
+  async function changeLayout(revoke) {
+    const message = byId('dlive-layout-message');
+    const button = byId(revoke ? 'dlive-show-revoke' : 'dlive-show-import');
+    button.disabled = true;
+    try {
+      if (window.TDeckMixerSetupIsDirty()) throw new Error('Save & Restart your setup changes before importing or revoking layout proof.');
+      const file = byId('dlive-show-file').files[0];
+      if (!revoke && !file) throw new Error('Choose a .tar.gz show file first.');
+      if (!revoke && file.size > 16 * 1024 * 1024) throw new Error('Show upload exceeds 16 MiB.');
+      const response = await fetch('/api/digico/setup/show-layout', {
+        method: revoke ? 'DELETE' : 'POST', headers: revoke ? {} : {'Content-Type': 'application/gzip'},
+        body: revoke ? undefined : file,
+      });
+      const result = await response.json();
+      if (!response.ok || !result.ok) throw new Error(result.error || 'Layout change failed.');
+      message.textContent = revoke ? 'Layout proof revoked; mappings retained. No audio commands sent.' :
+        'Show layout imported. No audio commands sent; fresh live checks still required.';
+      byId('dlive-show-file').value = '';
+      await window.TDeckReloadMixerSetup();
+    } catch (error) { message.textContent = error.message || 'Layout change failed.'; }
+    finally { button.disabled = revoke ? !saved.dlive_show_layout : false; }
+  }
+  byId('dlive-show-import').addEventListener('click', () => changeLayout(false));
+  byId('dlive-show-revoke').addEventListener('click', () => changeLayout(true));
   provider.addEventListener('change', toggle);
   byId('dlive-add-aux').addEventListener('click', () => auxes._mixOrganization.add(add(auxes, {bus: 1, stereo: false}, true)));
   byId('dlive-add-input').addEventListener('click', () => {

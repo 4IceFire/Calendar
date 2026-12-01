@@ -135,6 +135,18 @@ class PanTransport:
                 except OSError:
                     pass
 
+    def names_changed(self):
+        # Called under owner.lock: semantic changes (including ABA), not same-name
+        # freshness refresh, cancel captured work without reconnecting or replay.
+        with self.lock:
+            for command in list(self.queue) + ([self.pending] if self.pending else []):
+                command['error'] = ValueError('Pan name identity changed; command cancelled, not replayed')
+                self.command_errors[(command['aux'], command['channel'])] = str(command['error'])
+                command['dispatched'].set()
+                command['done'].set()
+            self.queue.clear()
+            self.pending = None
+
     def _invalidate(self, error):
         self.primed = False
         self.references.clear()
@@ -192,6 +204,22 @@ class PanTransport:
         pan = self._value(pan_key)
         if pan is None or not 0 <= pan <= 74:
             raise ValueError('Awaiting valid initial AUX pan observation')
+        # Enough fresh independent MIDI references MUST take the original direct
+        # path. Incomplete/mismatched/ambiguous scans cannot fall back around it.
+        if len(self._reference_candidates().get(aux, ())) == 2:
+            self._direct_identity(aux)
+        else:
+            self._layout_identity(aux, canonical)
+        if self.confirmation_count >= self.confirmation_budget:
+            raise ValueError('Pan observer budget reached; awaiting read-only session renewal')
+        if self.pending or self.queue:
+            raise ValueError('Pan command pending observed confirmation')
+        return pan_key
+
+    def _direct_identity(self, aux):
+        """Original complete two-independent-reference proof; never recurse."""
+        owner = self.owner
+        slot = owner._aux(aux)['pan_bus_slot']
         numbers = self.references.get(aux, ())
         references = []
         now = time.time()
@@ -206,8 +234,6 @@ class PanTransport:
             references.append((number, midi))
         if len(references) != 2 or abs(references[0][1] - references[1][1]) < 1.1:
             raise ValueError('Identity needs two independent enabled inputs with distinct non-off MIDI levels')
-        if self.confirmation_count >= self.confirmation_budget:
-            raise ValueError('Pan observer budget reached; awaiting read-only session renewal')
         candidates = []
         # Require complete fresh evidence across all 64 slots, not just a match
         # at the configured address. Missing/ambiguous alternatives fail closed.
@@ -222,9 +248,49 @@ class PanTransport:
                 candidates.append(candidate)
         if candidates != [slot]:
             raise ValueError('Configured AUX slot identity mismatched or ambiguous; never retargeting')
-        if self.pending or self.queue:
-            raise ValueError('Pan command pending observed confirmation')
-        return pan_key
+        return True
+
+    def _layout_identity(self, aux, canonical):
+        from dlive_show import validate_layout, slots
+        owner = self.owner
+        layout = validate_layout(owner.config.get('dlive_show_layout'), owner.config)
+        if layout is None:
+            raise ValueError('Identity needs two independent enabled inputs with distinct non-off MIDI levels; no imported layout')
+        mapping = slots(layout)
+        target = owner._aux(aux)
+        ordinal = target['bus']
+        if mapping.get(ordinal) != target['pan_bus_slot']:
+            raise ValueError('Imported layout target mapping changed')
+        def named(item):
+            name = layout['names'][item['bus']-1]
+            if not name or layout['names'].count(name) != 1:
+                raise ValueError('Participating imported AUX names must be nonblank and unique')
+            observed = owner.name_observations.get(owner._destination(item))
+            if (not observed or observed[2] is not owner.sock or
+                    time.monotonic() - observed[1] > self.freshness or observed[0] != name):
+                raise ValueError('Awaiting fresh actual MIDI AUX names matching imported layout')
+        named(target)
+        anchors = []
+        for item in owner.auxes:
+            n = item.get('bus')
+            if (item['channel'] == aux or not item.get('enabled', True) or not item.get('stereo')
+                    or mapping.get(n) != item.get('pan_bus_slot')):
+                continue
+            try:
+                named(item)
+                self._direct_identity(item['channel'])
+                anchors.append(n)
+            except ValueError:
+                continue
+        if not any(n < ordinal for n in anchors) or not any(n > ordinal for n in anchors):
+            raise ValueError('Layout needs two OTHER fresh directly proven strictly bracketing stereo AUX anchors and names')
+        midi, stamp = owner.observed.get((aux, canonical), (None, None))
+        if midi is None or not stamp or time.time() - stamp > self.freshness:
+            raise ValueError('Awaiting fresh canonical target MIDI level')
+        legs = [self._value(('level', canonical, s)) for s in (target['pan_bus_slot'], target['pan_bus_slot']+1)]
+        if any(raw is None for raw in legs) or not all(
+                raw == 0 if midi <= -90 else raw != 0 and abs((raw - 32768)/256 - midi) <= .52 for raw in legs):
+            raise ValueError('Target MIDI level must match BOTH fresh imported AH-Net legs')
 
     def _reference_candidates(self):
         """Worker selects two independent MIDI fingerprints per AUX, no I/O.
@@ -264,7 +330,9 @@ class PanTransport:
         with self.owner.lock, self.lock:
             try:
                 key = self._guard(aux, channel)
-                ready, message = True, 'Observed AUX identity verified'
+                ready = True
+                message = ('Observed AUX identity verified' if len(self._reference_candidates().get(aux, ())) == 2
+                           else 'Imported model-based layout with live bracketing anchors, names and target levels')
             except ValueError as exc:
                 ready, message = False, str(exc)
                 try:
@@ -289,7 +357,7 @@ class PanTransport:
         with self.owner.lock, self.lock:
             key = self._guard(aux, channel)
             command = dict(aux=aux, channel=channel, key=key, value=raw,
-                           generation=self.generation, midi=self.owner.sock,
+                           generation=self.generation, midi=self.owner.sock, name_epoch=self.owner.name_epoch,
                            done=threading.Event(), dispatched=threading.Event(),
                            deadline=time.monotonic() + self.command_timeout)
             self.queue.append(command)
@@ -418,6 +486,9 @@ class PanTransport:
             for aux in self.owner.auxes:
                 if aux.get('enabled', True) and aux.get('stereo') and 'pan_bus_slot' in aux:
                     slot = aux['pan_bus_slot']
+                    if self.owner.config.get('dlive_show_layout') and c not in reference_inputs:
+                        for side in (slot, slot + 1):
+                            specs.append((('level', c, side), obj, 0x1970 + offset + side))
                     specs.append((('pan', c, slot), obj, 0x1b70 + offset + slot))
         # Bounded paced batches shared by all browsers; no per-request I/O.
         for start in range(0, len(specs), 16):
@@ -460,6 +531,8 @@ class PanTransport:
                         if now >= command['deadline'] or command['generation'] != self.generation or command['midi'] is not self.owner.sock:
                             raise ValueError('Pan request expired or session changed; not replayed')
                         key = self._guard(command['aux'], command['channel'])
+                        if key != command['key'] or command['name_epoch'] != self.owner.name_epoch:
+                            raise ValueError('Pan target/name identity changed after enqueue; never retargeting')
                         handle = self.by_key[key]
                         obj, parameter, _ = self.bindings[handle]
                         # Reserve confirmation handle before the single write.

@@ -11,7 +11,7 @@ from dlive import DLiveMixerClient
 DEFAULTS = dict(personal_mix_provider='digico', dlive_enabled=False, dlive_ip='',
                 dlive_port=51325, dlive_midi_channel=1, dlive_pan_enabled=False, dlive_pan_port=51321, dlive_request_interval=.025,
                 dlive_retry_interval=1., dlive_stale_after=10., dlive_auxes=[], dlive_channels=[],
-                dlive_channel_organization=None, digico_channel_organization=None)
+                dlive_channel_organization=None, digico_channel_organization=None, dlive_show_layout=None)
 CONFIG_KEYS = tuple(DEFAULTS)
 LOCK = threading.RLock()
 _CLIENT = None
@@ -47,6 +47,8 @@ def validate_config(raw):
         value = cfg[key]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not low <= value <= high:
             raise ValueError(f'{key} must be finite, from {low} to {high}')
+    from dlive_show import derive_mappings
+    derive_mappings(cfg)
     for key, maximum in [('dlive_auxes', 93), ('dlive_channels', 128)]:
         items = cfg[key]
         if not isinstance(items, list) or len(items) > maximum:

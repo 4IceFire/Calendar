@@ -21,6 +21,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--ready-file', required=True)
     parser.add_argument('--pan', action='store_true')
+    parser.add_argument('--layout', action='store_true')
     args = parser.parse_args()
     original_connect = socket.socket.connect
     original_sendto = socket.socket.sendto
@@ -61,12 +62,25 @@ def main():
             fixture.cfg['dlive_channels'] = [dict(channel=n, label=f'Input {n}', group=group) for n, group in
                                              [(1, 'Vocals'), (2, ''), (3, 'Band'), (4, '')]]
             pan = None
-            if args.pan:
+            if args.pan or args.layout:
                 from pan_desk import PanDesk
                 pan = PanDesk()
                 desk.levels = {1: 47, 2: 87}
                 fixture.cfg.update(dlive_pan_enabled=True, dlive_pan_port=pan.port)
                 fixture.cfg['dlive_auxes'][0]['pan_bus_slot'] = 32
+            if args.layout:
+                from dlive import decode_level
+                fixture.cfg['dlive_auxes'] = [dict(channel=2000+n, bus=n, stereo=True, enabled=True,
+                    label='IEM' if n == 2 else name) for n, name in ((1, 'Lower'), (2, 'Target'), (3, 'Upper'))]
+                desk.level = 0
+                desk.levels.clear()
+                pan.level_values = {}
+                for aux, name, levels in ((1, b'Lower', (47, 87)), (2, b'Target', (47, 0)), (3, b'Upper', (67, 107))):
+                    desk.names[(5, 63+aux)] = name
+                    for c, value in enumerate(levels, 1):
+                        desk.send_levels[(c, 63+aux)] = value
+                        for slot in (2*(aux-1), 2*(aux-1)+1):
+                            pan.level_values[(c, slot)] = 0 if value == 0 else round(32768 + decode_level(value)*256)
             initial = copy.deepcopy(fixture.cfg)
             web._set_group_pages(2, ['page:digico_mixer'])
             web._set_group_digico_allowed_auxes(2, ['2002'])
@@ -85,13 +99,16 @@ def main():
                 mixer._cache['/Console/Aux_Outputs/modes'] = {'args': [1] * len(cfg.get('digico_auxes') or []), 'ts': time.time()}
                 return mixer
             fixture.stack.enter_context(patch.object(web, '_digico_client_factory', side_effect=mixer_factory))
-            allowed = {'static', 'personal_mixes_page', 'digico_config_page', 'auth_ping', 'auth_touch', 'api_status_summary', 'api_activity_log_alerts', 'admin_permissions_page', 'api_admin_group_update', 'api_admin_group_organization'}
+            allowed = {'static', 'personal_mixes_page', 'digico_config_page', 'auth_ping', 'auth_touch', 'api_status_summary', 'api_activity_log_alerts', 'admin_permissions_page', 'api_admin_group_update', 'api_admin_group_organization', 'api_dlive_show_layout', 'api_v1__api_dlive_show_layout'}
             for name in list(web.app.view_functions):
                 if name not in allowed and not name.startswith(('api_digico_', 'api_v1__api_digico_')):
                     web.app.view_functions[name] = lambda **kw: (web.jsonify(ok=False), 404)
             def gate():
                 prefix = '/__dlive_fixture__/'
                 path = web.request.path
+                if path == prefix + 'show' and args.layout:
+                    from test_dlive_show import show
+                    return web.Response(show(), content_type='application/gzip')
                 if path == prefix + 'health':
                     conn = web._db()
                     try:
@@ -113,7 +130,7 @@ def main():
                         pan.respond = True
                         pan.accept_writes = True
                         pan.ambiguous = False
-                    desk.level = 107
+                    desk.level = 0 if args.layout else 107
                     return web.jsonify(ok=True)
                 if path == prefix + 'grants' and web.request.method == 'POST':
                     web._set_group_digico_allowed_auxes(2, web.request.get_json())

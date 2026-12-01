@@ -66,6 +66,49 @@ class PanCapacityTests(unittest.TestCase):
     def test_128_inputs_six_auxes_with_twelve_independent_fingerprint_inputs(self):
         self._capacity(6, distinct_pairs=True)
 
+    def test_128_inputs_six_aux_layout_fallback_only_target_demand_stays_fresh(self):
+        from dlive import DLiveMixerClient, decode_level
+        from dlive_show import import_layout
+        from test_dlive_show import show
+        midi, ah = Desk(), PanDesk()
+        self.addCleanup(midi.close)
+        self.addCleanup(ah.close)
+        cfg = config(midi.port)
+        cfg.update(dlive_pan_enabled=True, dlive_pan_port=ah.port, dlive_stale_after=10,
+                   dlive_request_interval=.025, dlive_channels=[dict(channel=c) for c in range(1,129)],
+                   dlive_auxes=[dict(channel=2000+n, bus=n, stereo=True) for n in range(1,7)])
+        midi.level = 0
+        ah.level_values = {}
+        names = tuple('Aux'+str(n) for n in range(1,7))
+        for n in range(1,7):
+            midi.names[(5,63+n)] = names[n-1].encode()
+            pair = ((1, 47),) if n == 3 else ((2*n-1, 20+8*n), (2*n, 60+8*n))
+            for c, value in pair:
+                midi.send_levels[(c,63+n)] = value
+                for side in (2*(n-1),2*(n-1)+1):
+                    ah.level_values[(c,side)] = round(32768+decode_level(value)*256)
+        mixer = DLiveMixerClient(import_layout(cfg, show(names=names, config=bytes.fromhex('01000000000006000100000117'))))
+        self.addCleanup(mixer.close)
+        mixer.start()
+        maximum_read = 0
+        def ready():
+            nonlocal maximum_read
+            start = time.monotonic()
+            state = mixer.aux_state(2003)
+            maximum_read = max(maximum_read, time.monotonic()-start)
+            return all(c['panAvailable'] for c in state['channels'])
+        wait_for(ready, 18)
+        end = time.monotonic()+11
+        while time.monotonic() < end:
+            self.assertTrue(ready())
+            time.sleep(.2)
+        transport = mixer.pan_transport
+        self.assertLessEqual(len(transport.bindings), 128+768+10*64+118*12)
+        self.assertLess(maximum_read, .5)
+        self.assertEqual(mixer.set_pan(2003,128,1), 1)
+        self.assertEqual(len(ah.writes),1)
+        print('LAYOUT CAPACITY 128 inputs / 6 AUXes, target-only demand: bindings=', len(transport.bindings), 'max target read seconds=', maximum_read)
+
     def test_reference_reselection_discards_old_scans_and_refuses_until_fresh_proof(self):
         from test_dlive_pan import PanTransportTests
         fixture = PanTransportTests()
