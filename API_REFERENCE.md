@@ -841,6 +841,39 @@ Unlike legacy Companion-facing APIs, every DiGiCo endpoint enforces login and pa
 - **POST** `/api/digico/discover` (Config page permission)
 - **GET** `/api/digico_status`
 
+### Experimental dLive stereo AUX send pan and show layout
+
+With the dLive provider and experimental pan explicitly enabled, the existing
+personal-send `pan` endpoint accepts a finite JSON number in 0..1 (not a clamp;
+booleans/out-of-range values reject). It emits one guarded AH-Net F0 and returns
+`{ok:true, value:<observed normalized pan>, confirmed:true}` only after matching
+new post-dispatch readback. Unconfirmed/disconnected writes return 503 and must
+not be replayed automatically. Read state includes independent `panAvailable`,
+`panStale`, `panReadiness`, `panPending`, `panLastError` and observation-age fields;
+with pan enabled the unchanged-revision shortcut is disabled. Existing AUX
+resource scope, browser CSRF/origin, `digico` token scope/path constraints and
+provider/dispatch locks apply. Mono AUX pan remains unsupported.
+
+The Config browser owns **POST** raw `.tar.gz` bytes (maximum 16 MiB) and
+**DELETE** `/api/digico/setup/show-layout`, also under `/api/v1/...`. These are
+non-actuating import/replace and revoke operations; they require authenticated
+Config browser authority, CSRF and trusted origin and deny service tokens,
+scheduler and auth-disabled access. Import validates bounded show/current headers
+and required name records, then derives slots only for existing stereo AUX rows.
+Response is `{ok:true, layout:<compact validated metadata or null>}`; no archive
+or scene bodies are stored/returned. Generic setup cannot replace this authority,
+general Config preserves it, and Config ZIP restore drops it and disables dLive.
+Binding changes require reimport. Revoke retains mappings and the direct-only path.
+
+An imported file alone never authorizes pan. A target without two independent
+non-off direct references may use the explicitly reverse-engineered ordinal
+model only with two OTHER directly proven strictly bracketing AUXes, fresh real
+socket-tagged target/anchor names and actual canonical target MIDI level matching
+both fresh mapped AH-Net legs. Enough direct evidence always requires the
+original unique 64-slot proof, even if that proof currently conflicts or is
+incomplete. See `docs/DLIVE_STEREO_AUX_PAN.md` for all lifecycle guards, archive
+limits, setup and commissioning limitations. No new Companion action is added.
+
 ## dLive console strip controls (Companion 0.7.0)
 
 These are console faders/mutes, **not personal-monitor sends**. The existing

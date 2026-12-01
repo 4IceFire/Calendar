@@ -4,7 +4,16 @@
   <div class="form-check form-switch mb-3"><input id="dlive-enabled" type="checkbox" class="form-check-input"><label for="dlive-enabled" class="form-check-label">Enable dLive Personal Mixes</label></div>
   <div class="form-check form-switch mb-3"><input id="dlive-pan-enabled" type="checkbox" class="form-check-input"><label for="dlive-pan-enabled" class="form-check-label">Enable experimental AH-Net stereo AUX pan (commissioning required)</label></div>
   <label for="dlive-pan-port" class="form-label">AH-Net TCP port (same MixRack host)</label><input id="dlive-pan-port" class="form-control mb-3" type="number" min="1" max="65535" value="51321">
-  <p class="text-muted">Pan defaults off. Each stereo AUX needs an explicit internal bus slot, not its AUX ordinal. Readiness needs two independent enabled inputs with distinct non-off send levels and a fresh unique 64-slot MIDI/AH-Net identity check on both sides. Mapping saves never alter audio. Physical commissioning, Follow/Invert and FOH isolation checks are still required.</p>
+  <p class="text-muted">Pan defaults off. Import the current show to derive internal addresses for existing stereo AUX rows. The original direct two-reference proof remains supported. A one-input, equal-level or off send needs the imported model plus two other directly proven bracketing AUXes, fresh actual MIDI names and matching target levels on both AH-Net legs. Physical commissioning, Follow/Invert and FOH isolation checks are still required.</p>
+  <div class="border rounded p-3 mb-3">
+    <h3 class="h6">Current show layout</h3>
+    <p id="dlive-layout-status" role="status">Loading layout state…</p>
+    <label for="dlive-show-file" class="form-label">dLive show (.tar.gz, at most 16 MiB)</label>
+    <input id="dlive-show-file" class="form-control mb-2" type="file" accept=".tar.gz,application/gzip">
+    <p class="small text-muted">Uses saved connection and AUX rows; save setup edits first. Import/revoke sends no audio commands and grants no access. Only compact validated layout and names are retained, not scene bodies. Connection/base-channel changes require reimport. An imported file alone never authorizes pan.</p>
+    <div class="d-flex flex-wrap gap-2"><button id="dlive-show-import" type="button" class="btn btn-outline-primary">Import show layout</button><button id="dlive-show-revoke" type="button" class="btn btn-outline-danger" disabled>Revoke layout proof</button></div>
+    <p id="dlive-layout-message" class="small mt-2 mb-0" role="status"></p>
+  </div>
   <div class="row g-3 mb-3">
     <div class="col-md-6"><label for="dlive-ip" class="form-label">MixRack IP or hostname</label><input id="dlive-ip" class="form-control" autocomplete="off"></div>
     <div class="col-md-3"><label for="dlive-port" class="form-label">MIDI TCP port</label><input id="dlive-port" class="form-control" type="number" min="1" max="65535" value="51325"></div>

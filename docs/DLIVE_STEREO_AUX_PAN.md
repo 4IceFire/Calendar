@@ -16,11 +16,14 @@ plain control transport to an untrusted network or bypass a site's TLS policy.
    MixRack host/MIDI port/base channel and explicit input/AUX mappings. No existing
    group grants are migrated. The AH-Net connection uses **the same host**; it
    has no independent host, credential or downgrade fallback.
-3. For each intended **stereo** AUX, enter its manually commissioned internal
-   `pan_bus_slot` (0–62, left member; right is slot + 1). This is **not the AUX
-   ordinal**, MIDI note, physical socket or a label-derived number. Blank means
-   no pan control. Pairs may not overlap, including disabled mappings. Mono AUX
-   mappings cannot carry a pan slot. Never copy another show's slot layout.
+3. Save the existing intended AUX/input rows, then use **Import show layout**
+   with the current dLive `.tar.gz` show (at most 16 MiB). This derives internal
+   slots only for already configured stereo AUXes, without creating targets or
+   grants. Imported slots are read-only. Without an import, **Advanced pan mapping**
+   retains manual `pan_bus_slot` (0–62, left leg; right is slot + 1). This is not
+   a physical socket, MIDI note or label-derived address. Blank disables pan.
+   Mono AUXes cannot carry slots; pairs cannot overlap. Manual entry alone never
+   authorizes pan. Do not copy another show's layout.
 4. Manually set **Follow Main Pan OFF** for independent AUX pan, and check Invert
    and routing at the console. TDeck never changes these modes. On the tested
    offline Director, Follow On and Follow+Invert On ignored independent F0
@@ -30,8 +33,10 @@ plain control transport to an untrusted network or bypass a site's TLS policy.
    (51321 by default). The UDP heartbeat socket is bound before TCP connects and
    advertises its actual ephemeral port. Permit this only on the approved control
    network; no firewall or device settings are modified by TDeck.
-6. Provide at least **two independent enabled inputs with distinct non-off send
-   levels** on each intended AUX. Keep the levels separated by at least 1.1 dB
+6. The original **direct method** needs at least **two independent enabled inputs
+   with distinct non-off send levels** on the intended AUX. For one-input,
+   equal-level or off target mixes, use the guarded imported-layout method below;
+   never add unwanted audio routing merely to satisfy a fingerprint. Keep the levels separated by at least 1.1 dB
    in MIDI observations to avoid quantization/near-equality ambiguity. A linked
    stereo input pair counts as **one**, not two references. Both stereo input
    members must be enabled and have fresh independently read stereo flags before
@@ -53,8 +58,10 @@ plain control transport to an untrusted network or bypass a site's TLS policy.
    Repeat after show/topology/firmware changes. If readiness fails, investigate;
    do not alter levels automatically to make a guard pass.
 
-The all-slot uniqueness guard deliberately fails closed for common all-off/equal
-sends, stale MIDI data, partial AH-Net reads or excessive configured polling load.
+The direct all-slot uniqueness guard fails closed for all-off/equal sends.
+The imported-layout method can support those legitimate target states only with
+its additional live evidence. Both methods deny stale/partial/conflicting evidence
+or excessive configured polling load.
 Enable only the inputs/AUXes actually needed and verify refresh capacity on the
 real console. Increasing a stale timeout is not commissioning. The worker shares
 paced batches among all browsers; browser frequency does not add connections or
@@ -67,6 +74,66 @@ new connection; old reference subscriptions are not accumulated. Production-defa
 capacity regressions cover 128 inputs with two and six AUXes, including twelve
 different fingerprint inputs across six AUXes, beyond the ten-second freshness
 window. The timeout is not widened to hide load.
+
+## Imported model-based layout with live checks
+
+This is a reverse-engineered **contiguous ordinal-preserving stereo AUX model**,
+`left(n) = bankBase + 2*(n-1)`, not a vendor guarantee or live `MixConfig` getter.
+The parser recomputes bank base from counts and requires show version 14,
+MixConfig v1 (13 bytes, supported tail/counts/64-leg bounds), current snapshot
+65535 Input Mixer v3 header agreement, and the supported stereo AUX name record
+v1 (32 storage slots, **not** 32 allocated AUXes). Only compact validated counts
+encoding, allocated names, archive SHA-256 and exact host/MIDI-port/AH-Net-port/
+base-channel binding are retained. Scene bodies and the uploaded archive are
+never saved/extracted. TAR links/extensions, duplicates, noncanonical paths,
+unsupported required names/versions and bounded expansion/count overflow reject.
+Parsing uses uploaded bytes and standard library only; no server paths or Unix
+file-open flags are required, including on Windows.
+
+Fallback is eligible **only when target MIDI evidence lacks two fresh independent
+canonical distinct non-off references**. Enough direct references always require
+the original full 64-slot unique proof; a missing/mismatched/ambiguous direct
+scan may never be bypassed by fallback. Fallback requires all of:
+
+- A currently valid imported binding and derived expected target slot.
+- Two **other enabled** stereo AUXes in that bank, one strictly below and one
+  strictly above the target ordinal. Each must independently pass the original
+  fresh two-reference 64-slot proof at its expected imported slot. No same-side
+  anchoring, extrapolation, recursive/fallback anchors or automatic retargeting.
+- Fresh real MIDI names at typed AUX addresses for target and both anchors,
+  exact imported names after protocol trailing-NUL padding only. Participating
+  imported names must be nonblank and unique. UI labels and retained display
+  names are not evidence. Name observations carry the actual socket identity,
+  clear on disconnect/replacement, and refresh periodically on the shared worker.
+- The actual target canonical input's fresh MIDI level must match **both** fresh
+  AH-Net mapped legs within 0.52 dB. MIDI off requires both raw legs zero. Off
+  correlation is not an independent fingerprint. Both stereo input members must
+  remain enabled with fresh pair flags.
+
+Only the target's normal state request is needed. It renews bounded internal
+read-only MIDI leases for existing candidate anchors; those leases do not renew
+one another after target demand ends. No other AUX data or grants are exposed to
+scoped performers. AH-Net scans all 64 levels only for deduplicated direct
+references; other enabled inputs collect just configured mapped legs, preserving
+production freshness and 128-input capacity. All browsers share the workers.
+
+The full evidence is checked again at actual F0 dispatch. Captured canonical
+input/slot changes reject rather than retarget. Semantic name changes, including
+ABA, cancel old queued/pending work; identical-name freshness refreshes do not
+advance identity. Import/replace/revoke and normal provider/binding/remap changes
+close the old client and cancel its tickets. Actual dispatch remains inside the
+existing authorization/provider/config lock; confirmation remains outside it on
+a new post-dispatch handle with the unchanged 16-observer cap and no replay.
+Unobserved mixer-side changes within the freshness window remain a limitation of
+**both** methods; neither proves perfect instantaneous topology detection.
+
+**Revoke layout proof** removes only imported authority and retains current manual/
+derived mappings for the original direct-only path. Connection/base-channel
+changes revoke and require reimport. Ordinary setup cannot inject/replace layout
+metadata (identical roundtrips are allowed); general Config saves preserve it.
+Config ZIP restore always drops layout authority and leaves dLive disabled.
+Import/revoke never sends F0, changes a level, creates AUX rows or grants access.
+A successful import proves offline file consistency, not hardware completion.
 
 ## Observation and API contract
 
@@ -114,6 +181,16 @@ activation. No non-admin grants are automatically added.
   Read replies predating a mutation are discarded, and browser monotonic expiry
   disables pan if state reads stall. Healthy polls do not erase the field's last
   failed command; a later confirmed pan command clears that error.
+
+### Dedicated non-actuating layout API
+
+`POST /api/digico/setup/show-layout` accepts raw gzip show bytes, bounded to 16 MiB
+before parsing. `DELETE` at the same path revokes layout authority. Both have
+`/api/v1/...` aliases, require an authenticated Config browser session plus CSRF
+and trusted origin, and deny service-token, scheduler and auth-disabled authority.
+Responses contain `{ok, layout}` (compact metadata or null), never scene data.
+Unsupported archives/metadata return 400; oversized upload returns 413. Current
+layout metadata is visible to Config setup, not the scoped performer state API.
 
 ## Independently implemented wire behavior
 
@@ -170,6 +247,9 @@ python tests/run_dlive_isolated.py test_dlive_pan test_dlive_pan_webui test_dliv
 # Includes new pan plus relevant existing dLive / DiGiCo / frontend regressions:
 python tests/run_dlive_isolated.py
 npm ci --ignore-scripts
+python tests/dlive_ui_harness.py --layout --ready-file /private/scratch/layout-ready.json
+# New import + scoped one-input fallback + revoke workflow, all five projects:
+TDECK_BASE_URL=http://127.0.0.1:PORT npx playwright test tests/browser/dlive_layout.spec.js --workers=1
 python tests/dlive_ui_harness.py --pan --ready-file /private/scratch/pan-ready.json
 # Read its actual loopback URL and verify /__dlive_fixture__/health first:
 TDECK_BASE_URL=http://127.0.0.1:PORT npx playwright test tests/browser/dlive_pan.spec.js --workers=1

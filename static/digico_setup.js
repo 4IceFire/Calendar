@@ -433,7 +433,10 @@
   }
 
   async function loadSetup(forceFull) {
-    if (state.busy) return;
+    if (state.busy) {
+      if (forceFull) state.discoveryPending = true;
+      return;
+    }
     state.busy = true;
     try {
       const payload = await requestJson('/api/digico/setup');
@@ -538,10 +541,10 @@
   }
 
   root.addEventListener('input', event => {
-    if (event.target && event.target.matches('input, select, textarea')) state.dirty = true;
+    if (event.target && event.target.matches('input:not([type="file"]), select, textarea')) state.dirty = true;
   });
   root.addEventListener('change', event => {
-    if (event.target && event.target.matches('input, select, textarea')) state.dirty = true;
+    if (event.target && event.target.matches('input:not([type="file"]), select, textarea')) state.dirty = true;
   });
   field('digico-setup-save').addEventListener('click', saveSetup);
   field('digico-restart').addEventListener('click', () => action('/api/digico/restart', 'Restarting the UDP connection…', 'Connection restarted.'));
@@ -567,6 +570,8 @@
     });
   }
 
+  window.TDeckReloadMixerSetup = () => loadSetup(true);
+  window.TDeckMixerSetupIsDirty = () => state.dirty;
   window.TDeckMixerItemEditor = {iconControl, moveControls, updateMoveButtons, dirty};
 
   loadSetup(true);
