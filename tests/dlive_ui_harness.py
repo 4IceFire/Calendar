@@ -23,6 +23,7 @@ def main():
     parser.add_argument('--pan', action='store_true')
     parser.add_argument('--layout', action='store_true')
     args = parser.parse_args()
+    surface_contacts = []
     original_connect = socket.socket.connect
     original_sendto = socket.socket.sendto
     original_db = sqlite3.connect
@@ -33,6 +34,8 @@ def main():
         def connect(sock, address):
             if not isinstance(address, tuple) or not ipaddress.ip_address(address[0]).is_loopback:
                 raise RuntimeError('Non-loopback hardware blocked in dLive fixture')
+            if address[1] == 51328:
+                surface_contacts.append(list(address))
             return original_connect(sock, address)
         def sendto(sock, data, *args):
             if not ipaddress.ip_address(args[-1][0]).is_loopback:
@@ -116,7 +119,7 @@ def main():
                     finally:
                         conn.close()
                     return web.jsonify(fixture='tdeck-dlive', isolated=True, messages=[m.hex() for m in desk.messages],
-                                       config=fixture.cfg, grants=grants, pan_writes=[m.hex() for m in pan.writes] if pan else [], checkout_db_unchanged=(checkout.stat() if checkout.exists() else None) == before)
+                                       config=fixture.cfg, surface_contacts=surface_contacts, grants=grants, pan_writes=[m.hex() for m in pan.writes] if pan else [], checkout_db_unchanged=(checkout.stat() if checkout.exists() else None) == before)
                 if path == prefix + 'reset' and web.request.method == 'POST':
                     personal_mixes.close_client()
                     fixture.cfg.clear()
