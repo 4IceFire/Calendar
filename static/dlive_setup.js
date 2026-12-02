@@ -111,6 +111,7 @@
       byId('dlive-pan-enabled').checked = !!config.dlive_pan_enabled;
       byId('dlive-pan-port').value = config.dlive_pan_port || 51321;
       byId('dlive-ip').value = config.dlive_ip || '';
+      byId('dlive-surface-ip').value = config.dlive_surface_ip || '';
       byId('dlive-port').value = config.dlive_port || 51325;
       byId('dlive-midi-channel').value = config.dlive_midi_channel || 1;
       auxes.textContent = '';
@@ -124,6 +125,7 @@
       return {dlive_pan_enabled: byId('dlive-pan-enabled').checked, dlive_pan_port: Number(byId('dlive-pan-port').value),
         personal_mix_provider: provider.value, dlive_enabled: byId('dlive-enabled').checked,
         dlive_ip: byId('dlive-ip').value.trim(), dlive_port: Number(byId('dlive-port').value),
+        dlive_surface_ip: byId('dlive-surface-ip').value.trim(),
         dlive_midi_channel: Number(byId('dlive-midi-channel').value),
         dlive_auxes: collect(auxes, true), dlive_channels: collect(inputs, false),
         dlive_channel_organization: inputs._mixOrganization.organization()};

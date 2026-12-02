@@ -30,6 +30,7 @@ SERVICE_TOKEN_SCOPES = (
     "pixie",
     "digico",
     "dlive_control",
+    "dlive_scene_recall",
     "calendar",
     "config",
     "admin",
@@ -437,6 +438,56 @@ def rotate_service_token(
         raise
     finally:
         conn.close()
+
+
+def authenticate_service_token_snapshot(
+    conn: sqlite3.Connection, plaintext: str,
+) -> tuple[dict | None, str | None]:
+    """Read current authority on the caller's bounded write-reservation connection.
+
+    Never initialize/repair schema or update last-used here. The caller owns the
+    transaction, busy/progress deadlines, and connection lifetime through dispatch.
+    Incomplete schema is unavailable storage, not permission to scan and send.
+    """
+    raw = str(plaintext or "").strip()
+    if not raw or len(raw) > 512:
+        return None, "invalid_token"
+    required = {'id', 'name', 'description', 'token_prefix', 'token_hash',
+                'scopes_json', 'constraints_json', 'created_at', 'created_by',
+                'expires_at', 'last_used_at', 'revoked_at', 'revoked_by'}
+    columns = {row[1] for row in conn.execute('PRAGMA table_info(service_tokens)')}
+    indexes = {row[1] for row in conn.execute('PRAGMA index_list(service_tokens)')}
+    if not required.issubset(columns) or not {
+            'idx_service_tokens_prefix', 'idx_service_tokens_active'}.issubset(indexes):
+        raise sqlite3.DatabaseError('Service-token schema unavailable')
+    for name, expected in (
+            ('idx_service_tokens_prefix', ['token_prefix']),
+            ('idx_service_tokens_active', ['revoked_at', 'expires_at'])):
+        # Fixed internal index names only; no caller data enters SQL syntax.
+        actual = [row[2] for row in conn.execute('PRAGMA index_info(' + name + ')')]
+        if actual != expected:
+            raise sqlite3.DatabaseError('Service-token schema unavailable')
+    cursor = conn.execute('SELECT * FROM service_tokens WHERE token_hash=?',
+                          (token_digest(raw),))
+    cursor.row_factory = sqlite3.Row
+    row = cursor.fetchone()
+    if row is None:
+        return None, 'invalid_token'
+    try:
+        # Use the shared strict permission validator; malformed JSON/root types
+        # must never normalize into unrestricted constraints in this snapshot.
+        validate_token_permissions({'scopes': json.loads(row['scopes_json']),
+                                    'constraints': json.loads(row['constraints_json'])})
+    except (ValueError, TypeError):
+        return None, 'invalid_token'
+    public = _row_to_public_dict(row)
+    if public['invalid_constraints'] or (row['expires_at'] and _parse_timestamp(row['expires_at']) is None):
+        return None, 'invalid_token'
+    if row['revoked_at']:
+        return None, 'revoked_token'
+    if public['expired']:
+        return None, 'expired_token'
+    return public, None
 
 
 def authenticate_service_token(

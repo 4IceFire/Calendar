@@ -9,7 +9,7 @@ from digico import close_digico_client, get_digico_client_from_config
 from dlive import DLiveMixerClient
 
 DEFAULTS = dict(personal_mix_provider='digico', dlive_enabled=False, dlive_ip='',
-                dlive_port=51325, dlive_midi_channel=1, dlive_pan_enabled=False, dlive_pan_port=51321, dlive_request_interval=.025,
+                dlive_surface_ip='', dlive_port=51325, dlive_midi_channel=1, dlive_pan_enabled=False, dlive_pan_port=51321, dlive_request_interval=.025,
                 dlive_retry_interval=1., dlive_stale_after=10., dlive_auxes=[], dlive_channels=[],
                 dlive_channel_organization=None, digico_channel_organization=None, dlive_show_layout=None)
 CONFIG_KEYS = tuple(DEFAULTS)
@@ -34,6 +34,8 @@ def validate_config(raw):
         raise ValueError('dlive_pan_enabled must be boolean')
     if type(cfg['dlive_enabled']) is not bool:
         raise ValueError('dlive_enabled must be boolean')
+    from dlive_surface import surface_ip
+    cfg['dlive_surface_ip'] = surface_ip(cfg['dlive_surface_ip'])
     host = cfg['dlive_ip']
     if not isinstance(host, str) or len(host) > 253 or any(c.isspace() or ord(c) < 32 for c in host):
         raise ValueError('dLive host must be a hostname or IP without whitespace')
@@ -105,8 +107,8 @@ def validate_config(raw):
 
 def get_client(config):
     global _CLIENT, _SIGNATURE
-    cfg = validate_config(config)
-    signature = json.dumps({k: cfg[k] for k in CONFIG_KEYS}, sort_keys=True)
+    cfg = validate_config({k: v for k, v in config.items() if k != 'dlive_surface_ip'})
+    signature = json.dumps({k: cfg[k] for k in CONFIG_KEYS if k != 'dlive_surface_ip'}, sort_keys=True)
     with LOCK:
         if cfg['personal_mix_provider'] == 'digico':
             if _CLIENT is not None:

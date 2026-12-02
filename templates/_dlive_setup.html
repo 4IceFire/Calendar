@@ -20,6 +20,9 @@
     <div class="col-md-3"><label for="dlive-midi-channel" class="form-label">Base MIDI channel (1–12)</label><input id="dlive-midi-channel" class="form-control" type="number" min="1" max="12" value="1"></div>
   </div>
   <p class="text-muted">MixRack plain TCP: 51325. V2.0+ Surface plain TCP: 51328. TLS ports 51327/51329 and profile authentication are not supported: do not disable site security to use this provider. Use only an approved isolated control network. Enable MIDI Send and Receive in Utility / Control / MIDI.</p>
+  <label for="dlive-surface-ip" class="form-label">Optional Surface IP for Companion cue recall (blank disables)</label>
+  <input id="dlive-surface-ip" class="form-control mb-2" autocomplete="off" aria-describedby="dlive-surface-help">
+  <p id="dlive-surface-help" class="text-muted">Surface-only plain TCP 51328, using the base MIDI channel above. No MixRack fallback or TLS support. Saving never recalls a cue. In Scene Manager, select Surface MIDI and confirm the starting cue's assigned Recall ID (0–1999), which may differ from its Scene number. The desk owns any embedded sequence; TDeck sends one recall only.</p>
   <p class="text-muted">Arrange mappings in the AUXes and Channels tabs. Manual mono/stereo ordinals and input numbers are retained when moving rows.</p>
   <p class="text-muted">Send levels and read-only desk names are supported. Per-send mute, metering and ME-1 remote control are unavailable; stereo AUX pan is experimental and opt-in; no whole-input mute is substituted. AUX master level/mute are available through the scoped API only, keeping the performer layout unchanged.</p>
 </section>

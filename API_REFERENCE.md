@@ -9,6 +9,31 @@ This document lists the HTTP API endpoints implemented by the Flask Web UI serve
 - Auth: authenticated browser session or scoped Bearer service token when `auth_enabled` is true
 - Format: JSON (unless otherwise noted)
 
+## dLive Surface cue recall (Companion 0.9.0 dependency)
+
+`POST /api/dlive/surface/cues/<recall_id>/recall` (also `/api/v1/...`)
+accepts exactly JSON `{}` with canonical decimal Recall ID0–1999 and no query.
+Requires enabled authentication plus service-token `dlive_scene_recall`; normal
+wildcard semantics apply. Strip/personal-mix/read/admin scopes, browser cookies,
+legacy-anonymous/auth-disabled and internal/scheduler principals do not grant it.
+Constrain one target with `POST /api/dlive/surface/cues/128/recall` in normalized
+`allowed_paths`; the same restriction protects the versioned alias.
+
+Protected browser Personal Mixes setup owns optional `dlive_surface_ip`, a literal
+unicast IP, default blank/disabled. Generic saves preserve it; config import clears
+it and disables dLive. The sole target is Surface plain TCP51328 using the existing
+base MIDI channel. No client destination/raw bytes, TLS/alternate ports, MixRack
+fallback, scene enumeration or automatic replay. A Surface Cue Recall ID may differ
+from the Scene number; commission it in Scene Manager → Surface MIDI.
+
+Success: `{ok:true,targetMode:"surface",recallId:128,confirmed:false,status:"SentUnconfirmed"}`.
+This is one five-byte Bank Select/Program Change write, not physical confirmation
+or scene-chain completion. One nonqueued command at a time; busy/changed config
+rejects, failed/uncertain send is never retried. Current token authority and config
+revision are revalidated at the actual write. Normal strip controls/polling do not
+require this scope/Surface setting. See `docs/dlive-surface-cue-recall.md` for
+protocol provenance, commissioning and the loopback-only test contract.
+
 ## Props library and running order
 
 Every path below also has `/api/v1/props...` aliases returning

@@ -36,6 +36,7 @@ from werkzeug.utils import secure_filename
 from werkzeug.exceptions import RequestEntityTooLarge
 import json
 from contextlib import closing
+from contextvars import ContextVar
 import re
 from datetime import datetime, timedelta
 from tempfile import NamedTemporaryFile
@@ -625,10 +626,26 @@ _COMPANION_SURFACE_CELL_PX = 110
 _COMPANION_SURFACE_GUTTER_PX = 10
 
 
+# Set only while preparing an optional deadline-aware Activity Log actor. Lazy
+# Flask-Login resolution also reads groups; every _db() in that call tree shares
+# the budget without changing ordinary login/session/database callers.
+_activity_actor_deadline: ContextVar[float | None] = ContextVar('activity_actor_deadline', default=None)
+
+
 def _db() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(_AUTH_DB_PATH))
-    conn.row_factory = sqlite3.Row
-    return conn
+    deadline = _activity_actor_deadline.get()
+    conn = (sqlite3.connect(str(_AUTH_DB_PATH)) if deadline is None
+            else sqlite3.connect(str(_AUTH_DB_PATH), timeout=0))
+    try:
+        conn.row_factory = sqlite3.Row
+        if deadline is not None:
+            conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 100)
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Activity actor deadline')
+        return conn
+    except BaseException:
+        conn.close()
+        raise
 
 
 def _init_auth_db() -> None:
@@ -2205,8 +2222,9 @@ def log_event(
     request_path: str | None = None,
     ts: str | None = None,
     impersonation: dict[str, Any] | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any] | None:
-    """Persist a structured activity event and publish it to the live buffer."""
+    """Persist/publish an event; an optional monotonic deadline bounds storage waits."""
 
     action_s = str(action or '').strip()
     if not action_s:
@@ -2217,7 +2235,13 @@ def log_event(
     source_s = str(source or _activity_source_default() or 'system').strip().lower()
     ts_s = str(ts or _activity_now())
 
-    current_uid, current_uname, current_display = _activity_current_actor()
+    # Context-local propagation includes lazy current_user -> _load_user ->
+    # _user_record and group reads. Always restore it, including actor failures.
+    actor_deadline_token = _activity_actor_deadline.set(deadline)
+    try:
+        current_uid, current_uname, current_display = _activity_current_actor()
+    finally:
+        _activity_actor_deadline.reset(actor_deadline_token)
     actor_uid = actor_user_id if actor_user_id is not None else current_uid
     actor_name = str(actor_username if actor_username is not None else current_uname).strip()
     actor_label = str(actor_display if actor_display is not None else current_display).strip()
@@ -2249,8 +2273,14 @@ def log_event(
 
     row_id = None
     try:
-        conn = _db()
+        # Surface dispatch must not turn a bounded failure into a default SQLite
+        # busy wait while auditing it. Other callers keep the existing semantics.
+        conn = _db() if deadline is None else sqlite3.connect(str(_AUTH_DB_PATH), timeout=0)
         try:
+            if deadline is not None:
+                conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 100)
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('Activity storage deadline')
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS activity_log (
@@ -2319,8 +2349,11 @@ def log_event(
         'ip': ip_s,
         'request_path': path_s,
     }
-    with _activity_live_lock:
-        _activity_live_events.append(event)
+    if _activity_live_lock.acquire(timeout=-1 if deadline is None else max(0., deadline - time.monotonic())):
+        try:
+            _activity_live_events.append(event)
+        finally:
+            _activity_live_lock.release()
     return event
 
 
@@ -3469,6 +3502,8 @@ def _api_policy(path: str, method: str) -> dict[str, Any] | None:
         return {'scope': 'pixie', 'pages': ('page:config',)}
     if p.startswith('/api/pixie/'):
         return {'scope': 'pixie', 'pages': ('page:pixie_controls',)}
+    if re.fullmatch(r'/api/dlive/surface/cues/[^/]+/recall', p):
+        return {'scope': 'dlive_scene_recall', 'pages': (), 'automation_only': True}
     if re.fullmatch(r'/api/dlive/strips/[^/]+/\d+/(?:state|level|mute)', p):
         return {'scope': 'dlive_control', 'pages': (), 'automation_only': True}
     if p.startswith('/api/digico/setup') or p in ('/api/digico/restart', '/api/digico/discover'):
@@ -5009,6 +5044,10 @@ def _apply_config_transport_import_locked(zip_path: Path, selected_ids: list[str
                     restored['personal_mix_provider'] = utils.get_config().get('personal_mix_provider', 'digico')
                     restored['dlive_enabled'] = False
                     restored['dlive_show_layout'] = None  # ZIP restore never grants layout authority
+                    # Imported targets must never opt in to whole-show recall.
+                    restored['dlive_surface_ip'] = ''
+                    import dlive_surface
+                    dlive_surface.CONFIG_REVISION += 1
                     restored = validate_config(restored)
                     close_client()
                     restored.pop('propresenter_props_use_macros', None)
@@ -10890,6 +10929,15 @@ def api_digico_setup():
             cfg = utils.get_config()
             old_cfg = copy.deepcopy(cfg)
             cfg = copy.deepcopy(cfg)
+            import dlive_surface
+            if set(data) == {'dlive_surface_ip'}:
+                cfg['dlive_surface_ip'] = dlive_surface.surface_ip(data['dlive_surface_ip'])
+                utils.save_config(cfg)
+                utils.reload_config(force=True)
+                dlive_surface.CONFIG_REVISION += 1
+                log_event('digico.config.update', 'Updated optional Surface cue endpoint; no cue sent',
+                          source='web', status='success', details={'changed_keys': ['dlive_surface_ip']})
+                return jsonify(ok=True, status={})
             from personal_mixes import validate_config
             if any(_personal_mix_protected_key(key) and key not in _DIGICO_CONFIG_KEYS for key in data):
                 raise ValueError('Unknown Personal Mixes setting; TLS authentication is unsupported')
@@ -10926,6 +10974,7 @@ def api_digico_setup():
                 _dlive_layout_revision += 1  # Accepted intent, including equal/ABA writes.
             utils.save_config(cfg)
             utils.reload_config(force=True)
+            dlive_surface.CONFIG_REVISION += 1
             if _close_digico_client is not None:
                 _close_digico_client()
             client = _get_digico_client_from_config()
@@ -17094,6 +17143,8 @@ _props_routes.register(sys.modules[__name__])
 
 import dlive_routes as _dlive_routes
 _dlive_routes.register(sys.modules[__name__])
+import dlive_surface as _dlive_surface
+_dlive_surface.register(sys.modules[__name__])
 
 _register_api_v1_aliases()
 
