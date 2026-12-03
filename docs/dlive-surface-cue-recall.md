@@ -91,6 +91,17 @@ One dedicated socket prevents strip traffic from interleaving with the five-byte
 Bank Select / Program Change. A short send is uncertain and is never completed
 or replayed; this lifecycle follows only a full single send.
 
+## Runtime diagnostic trace
+
+`surface-runtime-v1` adds only bounded transport metadata to the existing private
+Activity Log details: configured destination, actual connected local/peer socket
+addresses, MIDI channel, submitted five-byte `wire_hex`, socket class and measured
+connect/post-send/open durations. It records no credential, Authorization header
+or received MIDI contents. `wire_hex` describes the submitted payload, not a
+packet capture or proof of physical recall. This trace does not alter the cue,
+authorization, connection lifetime, response, or retry policy. Retain it only as
+needed to compare the failing normal caller with the working direct tests.
+
 ## Vendor evidence
 
 Allen & Heath, **dLive MIDI Over TCP/IP Protocol V2.0**, publisher document:

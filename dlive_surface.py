@@ -81,14 +81,23 @@ def register(web):
             host, channel, _ = captured
             number = int(recall_id)
             payload = bytes((0xb0 | (channel - 1), 0, number // 128, 0xc0 | (channel - 1), number % 128))
-            details = dict(targetMode='surface', recallId=number)
+            details: dict[str, object] = dict(targetMode='surface', recallId=number, configured_host=host,
+                           midi_channel=channel, wire_hex=payload.hex(' '), trace='surface-runtime-v1')
             # Literal IP avoids unbounded DNS. A dedicated connection means this
             # indivisible five-byte payload cannot interleave with strip traffic.
             family = socket.AF_INET6 if ':' in host else socket.AF_INET
             try:
                 with socket.socket(family, socket.SOCK_STREAM) as sock:
                     sock.settimeout(min(CONNECT_TIMEOUT, max(.001, deadline - time.monotonic())))
+                    socket_started = time.monotonic()
                     sock.connect((host, 51328))
+                    details['connect_ms'] = round((time.monotonic() - socket_started) * 1000, 3)
+                    details['socket_type'] = type(sock).__module__ + '.' + type(sock).__name__
+                    try:
+                        peer, local = sock.getpeername(), sock.getsockname()
+                        details.update(peer_host=peer[0], peer_port=peer[1], local_host=local[0], local_port=local[1])
+                    except OSError:
+                        pass  # Diagnostics must not change dispatch behaviour.
                     sock.setblocking(False)
                     # Only the final nonblocking write is under shared config and
                     # token-write coordination; connect never blocks cached reads.
@@ -114,10 +123,13 @@ def register(web):
                                 return denied
                             if time.monotonic() >= deadline:
                                 raise TimeoutError('Surface recall send deadline')
+                            send_started = time.monotonic()
                             send_once(sock, payload)
                     # Separate bounded cleanup budget, outside BOTH reservations.
                     # BUSY remains held through drain and final socket close.
                     finish_write(sock)
+                    details['after_send_ms'] = round((time.monotonic() - send_started) * 1000, 3)
+                    details['socket_ms'] = round((time.monotonic() - socket_started) * 1000, 3)
             except (OSError, sqlite3.Error):
                 web.log_event(action='dlive.surface.recall', status='failure', source='companion',
                               summary='Surface cue recall failed or uncertain; not replayed', details=dict(details, result='FailedUncertain'), deadline=deadline)

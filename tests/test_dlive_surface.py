@@ -635,6 +635,21 @@ class SurfaceApiTests(unittest.TestCase):
         self.assertFalse(response.get_json()['confirmed'])
         self.assertEqual(self.contacts, [('127.0.0.1', 51328)])
 
+    def test_runtime_trace_records_actual_wire_and_socket_lifetime(self):
+        self.cfg['dlive_midi_channel'] = 12
+        response = self.client.post('/api/dlive/surface/cues/50/recall', json={}, headers=self.token())
+        self.assertEqual(response.status_code, 200, response.get_json())
+        details = self.web.log_event.call_args.kwargs['details']
+        self.assertIn('wire_hex', details, 'The real request needs a bounded transport trace')
+        self.assertEqual(details['wire_hex'], 'bb 00 00 cb 32')
+        self.assertEqual(details['configured_host'], '127.0.0.1')
+        self.assertEqual(details['midi_channel'], 12)
+        self.assertEqual(details['peer_host'], '127.0.0.1')
+        self.assertEqual(details['peer_port'], self.surface.port)
+        self.assertGreaterEqual(details['after_send_ms'], 2900)
+        self.assertGreaterEqual(details['socket_ms'], details['after_send_ms'])
+        self.assertEqual(self.contacts, [('127.0.0.1', 51328)])
+
     def test_literal_single_surface_recall(self):
         response = self.client.post('/api/v1/dlive/surface/cues/128/recall',
                                     json={}, headers=self.token())
