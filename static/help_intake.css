@@ -1,0 +1,16 @@
+/* Help intake and its protected-admin notification; use TDeck/Bootstrap tokens. */
+.tdeck-account-alerts { position: absolute; top: -.35rem; right: -.45rem; display: flex; gap: .35rem; align-items: center; }
+.tdeck-account-alerts .tdeck-log-alert-badge { position: static; }
+.tdeck-help-alert-badge, .tdeck-help-alert-badge:hover { background: #6c757d; color: #fff; }
+.help-intake .help-request { border: 1px solid var(--bs-border-color); border-left: 4px solid var(--bs-secondary); border-radius: .75rem; background: var(--bs-body-bg); box-shadow: 0 .18rem .65rem rgba(0,0,0,.1); padding: 1.25rem; }
+.help-intake .help-request-status-new { border-left-color: var(--bs-primary); }
+.help-request-heading { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: flex-start; justify-content: space-between; }
+.help-request-heading h2 { flex: 1 1 16rem; min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.help-request-description { white-space: pre-wrap; overflow-wrap: anywhere; margin: 1rem 0; }
+.help-request-meta, .help-request-details { overflow-wrap: anywhere; }
+.help-request-footer { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; padding-top: 1rem; margin-top: 1rem; border-top: 1px solid var(--bs-border-color); }
+.help-request-footer .form-select { width: 11rem; max-width: 100%; }
+.help-request-footer label { margin: 0; }
+.help-request-save-result { flex: 1 1 12rem; margin: 0; }
+.help-request-status-pill { white-space: nowrap; }
+@media (max-width: 575.98px) { .help-intake .help-request { padding: 1rem; } .help-request-heading h2 { flex-basis: 100%; } }
