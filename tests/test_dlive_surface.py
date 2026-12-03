@@ -17,6 +17,7 @@ class SurfaceDesk:
         self.listener.listen()
         self.listener.settimeout(.1)
         self.wires = []
+        self.unsolicited = False
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
@@ -33,6 +34,9 @@ class SurfaceDesk:
                 conn.settimeout(2)
                 wire = b''
                 try:
+                    if self.unsolicited:
+                        conn.sendall(b'\xbb\x63\x00\xbb\x62\x01\xbb\x06\x00' * 8)
+                        time.sleep(.04)
                     while True:
                         data = conn.recv(64)
                         if not data:
@@ -526,6 +530,85 @@ class SurfaceApiTests(unittest.TestCase):
         wait_for(lambda: len(self.surface.wires) == 1)
         self.assertEqual(self.surface.wires, [''])
         print('SCHEMA_FAULT_CACHED_READ elapsedMs=' + str(observations[0][1] * 1000), flush=True)
+
+    def test_full_send_half_closes_and_drains_after_releasing_reservations(self):
+        import sqlite3
+        from contextlib import closing
+        events = []
+        self.surface.unsolicited = True
+        headers = self.token(['dlive_scene_recall'])
+        original_send = socket.socket.send
+        original_shutdown = socket.socket.shutdown
+        original_recv = socket.socket.recv
+        request_thread = threading.current_thread()
+
+        def send(sock, data, *args):
+            if threading.current_thread() is request_thread:
+                events.append(('send', bytes(data)))
+            return original_send(sock, data, *args)
+
+        def shutdown(sock, how):
+            if threading.current_thread() is request_thread:
+                events.append(('shutdown', how))
+                self.assertFalse(self.web._media_operation_lock._is_owned())
+                with closing(sqlite3.connect(str(self.web._AUTH_DB_PATH), timeout=0)) as conn:
+                    conn.execute('BEGIN EXCLUSIVE')
+                # BUSY must remain held even though broad locks have been released.
+                denied = self.client.post('/api/dlive/surface/cues/0/recall', headers=headers, json={})
+                self.assertEqual(denied.status_code, 409)
+                self.assertEqual(denied.get_json()['error'], 'busy')
+            return original_shutdown(sock, how)
+
+        def recv(sock, size, *args):
+            if threading.current_thread() is request_thread:
+                events.append(('recv', size))
+            return original_recv(sock, size, *args)
+
+        with (patch.object(socket.socket, 'send', send),
+              patch.object(socket.socket, 'shutdown', shutdown),
+              patch.object(socket.socket, 'recv', recv)):
+            response = self.client.post('/api/dlive/surface/cues/50/recall', json={}, headers=headers)
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertFalse(response.get_json()['confirmed'])
+        self.assertEqual(events[:2], [('send', b'\xb0\x00\x00\xc0\x32'), ('shutdown', socket.SHUT_WR)])
+        self.assertTrue(any(kind == 'recv' for kind, _ in events), events)
+        self.assertEqual(sum(kind == 'send' for kind, _ in events), 1)
+
+    def test_cleanup_after_send_deadline_is_bounded_and_stays_unconfirmed(self):
+        import dlive_surface
+        headers = self.token(['dlive_scene_recall'])
+        original = socket.socket.send
+        sent = []
+
+        def send(sock, data, *args):
+            sent.append(bytes(data))
+            result = original(sock, data, *args)
+            # Simulate dispatch consuming the rest of its budget AFTER full send.
+            time.sleep(.06)
+            return result
+
+        with (patch.object(dlive_surface, 'TOTAL_TIMEOUT', .05),
+              patch.object(socket.socket, 'send', send),
+              patch.object(socket.socket, 'recv', side_effect=ConnectionResetError)):
+            started = time.monotonic()
+            response = self.client.post('/api/dlive/surface/cues/50/recall', json={}, headers=headers)
+            elapsed = time.monotonic() - started
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(response.get_json()['status'], 'SentUnconfirmed')
+        self.assertFalse(response.get_json()['confirmed'])
+        self.assertEqual(sent, [b'\xb0\x00\x00\xc0\x32'])
+        self.assertLess(elapsed, .5)
+
+    def test_partial_single_send_is_uncertain_without_cleanup_or_replay(self):
+        headers = self.token(['dlive_scene_recall'])
+        with (patch.object(socket.socket, 'send', return_value=2) as send,
+              patch.object(socket.socket, 'shutdown') as shutdown):
+            response = self.client.post('/api/dlive/surface/cues/50/recall', json={}, headers=headers)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.get_json()['error'], 'unconfirmed')
+        send.assert_called_once_with(b'\xb0\x00\x00\xc0\x32')
+        shutdown.assert_not_called()
+        self.assertEqual(self.contacts, [('127.0.0.1', 51328)])
 
     def test_literal_single_surface_recall(self):
         response = self.client.post('/api/v1/dlive/surface/cues/128/recall',
