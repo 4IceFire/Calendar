@@ -122,8 +122,17 @@ def register(web):
                 web.log_event(action='dlive.surface.recall', status='failure', source='companion',
                               summary='Surface cue recall failed or uncertain; not replayed', details=dict(details, result='FailedUncertain'), deadline=deadline)
                 return web._api_json_error(503, 'unconfirmed', 'Recall failed or uncertain; not retried. Check the desk before another deliberate recall.')
-            web.log_event(action='dlive.surface.recall', status='info', source='companion',
-                          summary='Surface cue recall sent; physical result unconfirmed', details=dict(details, result='SentUnconfirmed'), deadline=deadline)
+            # Dispatch is complete. Its one-second admission deadline must not
+            # discard audit after the separate, physically verified open window.
+            # Audit failure cannot turn an already-sent command into a definite
+            # command failure (or invite a replay).
+            try:
+                web.log_event(action='dlive.surface.recall', status='info', source='companion',
+                              summary='Surface cue recall sent; physical result unconfirmed',
+                              details=dict(details, result='SentUnconfirmed'), deadline=time.monotonic() + .15)
+            except Exception as exc:
+                import logging
+                logging.getLogger(__name__).warning('Surface recall sent; terminal audit unavailable (%s)', type(exc).__name__)
             return web.jsonify(ok=True, targetMode='surface', recallId=number, confirmed=False, status='SentUnconfirmed')
         finally:
             BUSY.release()

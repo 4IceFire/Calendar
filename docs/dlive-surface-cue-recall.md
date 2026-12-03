@@ -69,21 +69,27 @@ that deadline; reject any relevant setup/import revision, including A→B→A/no
 setup saves. Reauthenticate current credential/scopes/path constraints immediately
 before the single nonblocking `send` under a short SQLite token-write reservation.
 Token revocation/rotation/permission changes therefore cannot race that dispatch.
-No acknowledgement wait, reconnect worker, retry or retained socket. After a
-full send, `dlive_surface_transport.finish_write` half-closes with `SHUT_WR` and
-discards unsolicited input until EOF, error, 65,536 received bytes or a separate
-150ms cleanup deadline. This avoids immediate close with unread receive data,
-which can reset a Windows TCP connection before a peer reads the command. Drain
-is not an ACK or readback; cleanup errors leave `SentUnconfirmed` unchanged. The
-one-second dispatch/audit deadline is unchanged; transport lifecycle can add up
-to 150ms afterward (1.15s bounded dispatch + cleanup budget, excluding API
-admission/OS scheduling). Audit still uses the original dispatch deadline. The
-SQLite reservation and general configuration/media lock are released before
-half-close/drain; process-wide BUSY remains held through final socket close.
-Reads/ordinary controls remain responsive during connect and drain. One dedicated
-socket prevents strip traffic from interleaving with Bank Select / Program Change.
-A short send is uncertain and its remainder is not replayed; cleanup follows only
-a full send.
+No acknowledgement wait, reconnect worker or retry. After a full send,
+`dlive_surface_transport.finish_write` keeps the write side OPEN while discarding
+unsolicited MIDI for three seconds, matching both owner-confirmed live tests
+(including the test with no startup wait). Immediate FIN plus150ms drain was
+insufficient on the actual Surface; successful Windows loopback alone did not
+establish physical acceptance. Only after this open interval does it issue
+`SHUT_WR` and drain for up to another150ms. EOF/reset can end cleanup earlier.
+Reads are capped at65,536bytes across both phases; a saturated peer does not
+force early FIN. No received data is interpreted as an acknowledgement.
+
+The original one-second dispatch/auth deadline is unchanged. Hold plus cleanup
+adds at most3.15s outside configuration/media and SQLite locks; BUSY is retained
+through final close. Terminal post-send audit gets a fresh150ms budget, because
+the old dispatch deadline has elapsed. Post-send audit failures cannot turn a
+sent command into a definite failure or trigger a replay. The combined budgets
+are4.3s excluding admission/OS scheduling; Companion's default request timeout
+is5000ms. Custom shorter HTTP timeouts can still report an uncertain result;
+never retry automatically. Other mixer reads/controls remain independent.
+One dedicated socket prevents strip traffic from interleaving with the five-byte
+Bank Select / Program Change. A short send is uncertain and is never completed
+or replayed; this lifecycle follows only a full single send.
 
 ## Vendor evidence
 

@@ -47,7 +47,8 @@ class SurfaceTransportTests(unittest.TestCase):
         sock = FakeSocket([b'unsolicited', b''])
         transport.send_once(sock, PAYLOAD)
         transport.finish_write(sock)
-        self.assertEqual(sock.events[:2], [('send', PAYLOAD), ('shutdown', socket.SHUT_WR)])
+        self.assertEqual(sock.events[0], ('send', PAYLOAD))
+        self.assertLess(next(i for i,e in enumerate(sock.events) if e[0]=='recv'), next(i for i,e in enumerate(sock.events) if e[0]=='shutdown'))
         self.assertEqual([event for event in sock.events if event[0] == 'send'], [('send', PAYLOAD)])
         self.assertEqual(sum(event[0] == 'recv' for event in sock.events), 2)
 
@@ -73,11 +74,13 @@ class SurfaceTransportTests(unittest.TestCase):
         sock = FakeSocket(shutdown_error=True)
         transport.send_once(sock, PAYLOAD)
         transport.finish_write(sock)
-        self.assertFalse(any(event[0] == 'recv' for event in sock.events))
+        shutdown_index = next(i for i,e in enumerate(sock.events) if e[0] == 'shutdown')
+        self.assertFalse(any(e[0] == 'recv' for e in sock.events[shutdown_index + 1:]))
+        self.assertEqual(sum(e[0] == 'send' for e in sock.events), 1)
 
     def test_saturated_receive_stops_at_byte_cap(self):
         sock = FakeSocket([b'x' * 4096] * 100)
-        with patch.object(transport.time, 'monotonic', return_value=10.):
+        with patch.object(transport.time, 'monotonic', return_value=10.), patch.object(transport.time, 'sleep') as sleep:
             transport.finish_write(sock)
         reads = [size for kind, size in sock.events if kind == 'recv']
         self.assertEqual(sum(reads), transport.DRAIN_BYTE_LIMIT)
@@ -86,10 +89,10 @@ class SurfaceTransportTests(unittest.TestCase):
 
     def test_continuous_receive_stops_at_separate_wall_deadline(self):
         sock = FakeSocket([b'x'] * 100)
-        with patch.object(transport.time, 'monotonic', side_effect=[10., 10.05, 10.10, 10.16]):
+        with patch.object(transport.time, 'monotonic', side_effect=[10., 10.05, 10.10, 13.01, 13.02, 13.18]):
             transport.finish_write(sock)
         self.assertEqual(sum(kind == 'recv' for kind, _ in sock.events), 2)
-        self.assertTrue(all(0 < value <= .15 for kind, value in sock.events if kind == 'timeout'))
+        self.assertTrue(all(0 < value <= 3. for kind, value in sock.events if kind == 'timeout'))
 
     def test_real_unsolicited_peer_gets_exact_command_and_eof(self):
         for mode in ('eof', 'silent', 'streaming'):
@@ -105,7 +108,7 @@ class SurfaceTransportTests(unittest.TestCase):
                     def peer():
                         try:
                             with listener.accept()[0] as conn:
-                                conn.settimeout(2)
+                                conn.settimeout(5)
                                 conn.sendall(bytes.fromhex('bb6300bb6201bb0600') * 8)
                                 ready.set()
                                 time.sleep(.04)
@@ -140,9 +143,8 @@ class SurfaceTransportTests(unittest.TestCase):
                             transport.send_once(client, PAYLOAD)
                             transport.finish_write(client)
                             elapsed = time.monotonic() - started
-                        self.assertLess(elapsed, .3)
-                        if mode != 'eof':
-                            self.assertGreaterEqual(elapsed, .12)
+                        self.assertLess(elapsed, 3.6)
+                        self.assertGreaterEqual(elapsed, 2.9)
                     finally:
                         thread.join(3)
                     self.assertFalse(thread.is_alive())

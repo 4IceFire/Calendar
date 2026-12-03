@@ -31,7 +31,7 @@ class SurfaceDesk:
             except OSError:
                 return
             with conn:
-                conn.settimeout(2)
+                conn.settimeout(5)
                 wire = b''
                 try:
                     if self.unsolicited:
@@ -570,7 +570,8 @@ class SurfaceApiTests(unittest.TestCase):
             response = self.client.post('/api/dlive/surface/cues/50/recall', json={}, headers=headers)
         self.assertEqual(response.status_code, 200, response.get_json())
         self.assertFalse(response.get_json()['confirmed'])
-        self.assertEqual(events[:2], [('send', b'\xb0\x00\x00\xc0\x32'), ('shutdown', socket.SHUT_WR)])
+        self.assertEqual(events[0], ('send', b'\xb0\x00\x00\xc0\x32'))
+        self.assertLess(next(i for i,e in enumerate(events) if e[0]=='recv'), next(i for i,e in enumerate(events) if e[0]=='shutdown'))
         self.assertTrue(any(kind == 'recv' for kind, _ in events), events)
         self.assertEqual(sum(kind == 'send' for kind, _ in events), 1)
 
@@ -608,6 +609,30 @@ class SurfaceApiTests(unittest.TestCase):
         self.assertEqual(response.get_json()['error'], 'unconfirmed')
         send.assert_called_once_with(b'\xb0\x00\x00\xc0\x32')
         shutdown.assert_not_called()
+        self.assertEqual(self.contacts, [('127.0.0.1', 51328)])
+
+    def test_post_send_hold_uses_fresh_bounded_audit_budget(self):
+        import dlive_surface
+        import sqlite3
+        headers = self.token(['dlive_scene_recall'])
+        with (patch.object(self.web, 'log_event', self.real_log_event),
+              patch.object(dlive_surface, 'finish_write', side_effect=lambda sock: time.sleep(1.05))):
+            response = self.client.post('/api/dlive/surface/cues/50/recall', json={}, headers=headers)
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(response.get_json()['status'], 'SentUnconfirmed')
+        with sqlite3.connect(str(self.web._AUTH_DB_PATH)) as c:
+            row = c.execute("SELECT summary FROM activity_log WHERE action='dlive.surface.recall' ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertIsNotNone(row, 'The elapsed send deadline must not discard the terminal audit')
+        self.assertIn('unconfirmed', row[0])
+
+    def test_post_send_audit_failure_never_reports_definite_command_failure(self):
+        import sqlite3
+        headers = self.token(['dlive_scene_recall'])
+        with patch.object(self.web, 'log_event', side_effect=sqlite3.OperationalError('synthetic audit busy')):
+            response = self.client.post('/api/dlive/surface/cues/50/recall', json={}, headers=headers)
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(response.get_json()['status'], 'SentUnconfirmed')
+        self.assertFalse(response.get_json()['confirmed'])
         self.assertEqual(self.contacts, [('127.0.0.1', 51328)])
 
     def test_literal_single_surface_recall(self):
