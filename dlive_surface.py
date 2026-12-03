@@ -6,6 +6,7 @@ import threading
 import time
 from contextlib import contextmanager, closing
 from api_security import authenticate_service_token_snapshot
+from dlive_surface_transport import send_once, finish_write
 
 BUSY = threading.Lock()
 CONFIG_REVISION = 0  # Mutated only under the shared configuration lock.
@@ -113,8 +114,10 @@ def register(web):
                                 return denied
                             if time.monotonic() >= deadline:
                                 raise TimeoutError('Surface recall send deadline')
-                            if sock.send(payload) != len(payload):
-                                raise OSError('Partial Surface write')
+                            send_once(sock, payload)
+                    # Separate bounded cleanup budget, outside BOTH reservations.
+                    # BUSY remains held through drain and final socket close.
+                    finish_write(sock)
             except (OSError, sqlite3.Error):
                 web.log_event(action='dlive.surface.recall', status='failure', source='companion',
                               summary='Surface cue recall failed or uncertain; not replayed', details=dict(details, result='FailedUncertain'), deadline=deadline)

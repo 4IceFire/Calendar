@@ -69,10 +69,21 @@ that deadline; reject any relevant setup/import revision, including A→B→A/no
 setup saves. Reauthenticate current credential/scopes/path constraints immediately
 before the single nonblocking `send` under a short SQLite token-write reservation.
 Token revocation/rotation/permission changes therefore cannot race that dispatch.
-No waiting for a reply, reconnect worker, retry or retained socket. Reads/ordinary
-controls remain responsive during connect. One dedicated socket prevents strip
-traffic from interleaving with Bank Select / Program Change. A short send is
-uncertain and its remainder is not replayed.
+No acknowledgement wait, reconnect worker, retry or retained socket. After a
+full send, `dlive_surface_transport.finish_write` half-closes with `SHUT_WR` and
+discards unsolicited input until EOF, error, 65,536 received bytes or a separate
+150ms cleanup deadline. This avoids immediate close with unread receive data,
+which can reset a Windows TCP connection before a peer reads the command. Drain
+is not an ACK or readback; cleanup errors leave `SentUnconfirmed` unchanged. The
+one-second dispatch/audit deadline is unchanged; transport lifecycle can add up
+to 150ms afterward (1.15s bounded dispatch + cleanup budget, excluding API
+admission/OS scheduling). Audit still uses the original dispatch deadline. The
+SQLite reservation and general configuration/media lock are released before
+half-close/drain; process-wide BUSY remains held through final socket close.
+Reads/ordinary controls remain responsive during connect and drain. One dedicated
+socket prevents strip traffic from interleaving with Bank Select / Program Change.
+A short send is uncertain and its remainder is not replayed; cleanup follows only
+a full send.
 
 ## Vendor evidence
 
@@ -103,7 +114,14 @@ The loopback peer imports no production encoder and sends no acknowledgement.
 
 ## Verification / remaining site work
 
-Backend: `TMPDIR=<private-scratch> <project-python> tests/run_dlive_isolated.py test_dlive_surface`.
+Backend: `TMPDIR=<private-scratch> <project-python> tests/run_dlive_isolated.py test_dlive_surface_transport test_dlive_surface test_activity_audit_deadline`.
+The stdlib-only helper and portable tests can be copied alone to a private Windows
+loopback workspace (no webui, secrets, configuration or databases). From that
+workspace root: `python -m unittest discover -s tests -p test_dlive_surface_transport.py -v`.
+These exercise the same `send_once` / `finish_write` used by the actual endpoint,
+including unsolicited traffic, EOF, silent/streaming peers, byte/time saturation,
+partial send and reset. Windows acceptance and real Surface root cause/physical
+result remain independent gates; Linux loopback does not prove those outcomes.
 The normal combined dLive/pan/provider/security suites remain applicable.
 Rendered setup: `tests/browser/dlive_surface.spec.js` against the marked loopback
 `tests/dlive_ui_harness.py`, all five Playwright projects, one worker.
