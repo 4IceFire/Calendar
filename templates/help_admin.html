@@ -1,9 +1,22 @@
 {% extends 'base.html' %}
 {% set page_title = 'Help intake' %}
 {% block content %}
-<p>Private Admin intake. Access requests never grant permissions. Only the owner can admit a feature through Billy, with separate implementation approval.</p>
-<button id="help-refresh" class="btn btn-outline-secondary mb-3">Refresh</button>
-<p id="help-admin-result" role="status" aria-live="polite"></p>
-<div id="help-requests" class="d-grid gap-3"></div>
+<section class="help-intake" aria-label="Help requests">
+  <p class="text-muted mb-3">Review new requests and keep ongoing work here. Resolved requests are filed away, not deleted.</p>
+  <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+    <div class="btn-group" role="group" aria-label="Request view">
+      <button id="help-active" class="btn btn-secondary" type="button" aria-pressed="true">Active <span id="help-active-count" class="badge text-bg-light ms-1">—</span></button>
+      <button id="help-resolved" class="btn btn-outline-secondary" type="button" aria-pressed="false">Resolved <span id="help-resolved-count" class="badge text-bg-light ms-1">—</span></button>
+    </div>
+    <button id="help-refresh" class="btn btn-outline-secondary" type="button">Refresh</button>
+  </div>
+  <p id="help-admin-result" class="small" role="status" aria-live="polite"></p>
+  <div id="help-requests" class="d-grid gap-3" aria-busy="true"></div>
+  <div class="d-flex justify-content-between gap-2 mt-3">
+    <button id="help-newer" class="btn btn-outline-secondary" type="button" hidden>Newer requests</button>
+    <button id="help-older" class="btn btn-outline-secondary ms-auto" type="button" hidden>Older requests</button>
+  </div>
+  <details class="small text-muted mt-4"><summary>About this intake</summary><p class="mt-2">Access requests never grant permissions. Only the owner can admit a feature through Billy, with separate implementation approval.</p></details>
+</section>
 {% endblock %}
 {% block scripts %}<script src="{{ static_asset('help_admin.js') }}"></script>{% endblock %}

@@ -94,11 +94,23 @@ class HelpStore:
             if cursor.rowcount != 1:
                 raise HelpError('Request changed. Reload before saving.', 409)
 
-    def list_requests(self, offset=0):
+    def counts(self):
+        with closing(self.connect()) as conn:
+            counts = dict(conn.execute('SELECT status,COUNT(*) FROM requests GROUP BY status'))
+        result = {status: counts.get(status, 0) for status in ('new', 'in_progress', 'resolved')}
+        result['active'] = result['new'] + result['in_progress']
+        return result
+
+    def list_requests(self, offset=0, view=None):
         if type(offset) is not int or offset < 0:
             raise HelpError('Invalid intake page.')
+        if view not in (None, 'active', 'resolved'):
+            raise HelpError('Invalid intake view.')
+        condition = {None: '', 'active': "WHERE status IN ('new','in_progress')",
+                     'resolved': "WHERE status='resolved'"}[view]
         with closing(self.connect()) as conn:
-            result = [dict(row) for row in conn.execute('SELECT * FROM requests ORDER BY created_at DESC,id DESC LIMIT 100 OFFSET ?', (offset,))]
+            result = [dict(row) for row in conn.execute(
+                'SELECT * FROM requests ' + condition + ' ORDER BY created_at DESC,id DESC LIMIT 100 OFFSET ?', (offset,))]
             for item in result:
                 import json
                 item['source'] = json.loads(item.pop('source_json')) if item.get('source_json') else None
