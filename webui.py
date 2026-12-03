@@ -3415,6 +3415,7 @@ def _inject_auth():
         'csrf_token': _csrf_token,
         'current_user': current_user,
         'is_authenticated': is_authed,
+        'help_intake_admin': _help_authenticated(admin=True),
         'view_as': getattr(g, '_view_as_context', None),
     }
 
@@ -4419,10 +4420,29 @@ def api_admin_help_list():
     from help_requests import HelpStore, HelpError
     try:
         offset = int(request.args.get('offset', '0'))
-        items = HelpStore(_help_store_path()).list_requests(offset=offset)
-        return jsonify(ok=True, requests=items, offset=offset)
+        view = request.args.get('view', 'active')
+        store = HelpStore(_help_store_path())
+        items = store.list_requests(offset=offset, view=view)
+        counts = store.counts()
+        response = jsonify(ok=True, requests=items, offset=offset, view=view, counts=counts,
+                           has_more=offset + len(items) < counts[view])
+        response.headers['Cache-Control'] = 'no-store'
+        return response
     except (ValueError, HelpError):
         return jsonify(ok=False, error='Invalid intake page.'), 400
+    except (OSError, sqlite3.Error):
+        return _help_storage_error()
+
+
+@app.get('/api/admin/help-requests/summary')
+def api_admin_help_summary():
+    if not _help_authenticated(admin=True):
+        return jsonify(ok=False, error='Protected Admin membership is required.'), 403
+    from help_requests import HelpStore
+    try:
+        response = jsonify(ok=True, counts=HelpStore(_help_store_path()).counts())
+        response.headers['Cache-Control'] = 'no-store'
+        return response
     except (OSError, sqlite3.Error):
         return _help_storage_error()
 

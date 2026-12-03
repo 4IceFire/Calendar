@@ -52,11 +52,29 @@ below; this Config section does not provision credentials or assert chat deliver
 
 ## Protected Admin intake
 
-Open **Help → Admin intake** (`/admin/help-requests`). It shows authenticated
-username, request, UTC time, source labels/installation and channel states. Legacy
-requests honestly say **source not recorded**. Choose **New**, **In progress** or
-**Resolved** to autosave; stale revisions are rejected. **Refresh** reloads newest;
-**Older requests** pages in batches of 100. `page:admin` alone is not protected Admin.
+Open **Account menu → Admin intake** or **Help → Admin intake**
+(`/admin/help-requests`). **Active** is the default view and contains **New** and
+**In progress** requests. Choosing **Resolved** autosaves and files the request in
+the separate **Resolved** view; it does not delete any request or delivery record.
+Open that view and choose **New** or **In progress** to return a request to Active.
+The view counts include all matching requests, not just the current page.
+
+Cards show the subject, a labelled status, authenticated requester, category and
+submission time in the browser's local date/time format. **Request and delivery
+details** expands source/installation, correlation ID and channel states. Legacy
+requests honestly say **source not recorded**. Failed saves retain the original
+status and report the error beside its control; stale revisions require Refresh.
+**Refresh** reloads newest; **Older requests** and **Newer requests** page in batches
+of 100 within the selected view. `page:admin` alone is not protected Admin.
+
+Protected intake admins also see a **grey new-Help-request count** beside the log
+notification and in the account menu. It counts requests whose status is **New**,
+not unread requests: opening intake does not acknowledge them. Counts refresh
+every 15 seconds while the tab is visible and after intake status changes. Marking
+a request In progress or Resolved removes it from the new count; reopening as New
+adds it again. Zero counts are hidden. An unavailable count is hidden rather than
+retaining an old value. Non-admins receive neither the badge nor its polling script;
+the summary API independently enforces the same protected browser-admin boundary.
 
 `help.submit`, `help.triage` and `help.settings` use the Activity Log. Request bodies,
 addresses, credential values and private notification configuration are not audit
