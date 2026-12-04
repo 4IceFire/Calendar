@@ -3545,6 +3545,8 @@ def _api_policy(path: str, method: str) -> dict[str, Any] | None:
 def _api_scheduler_path_denied(path: str) -> bool:
     """Keep scheduled actions out of credential and setup administration."""
     p = _api_normalized_path(path)
+    if p.startswith(('/api/events/', '/api/ui/events')):
+        return True
     if p.startswith(('/api/admin/', '/api/config', '/api/companion-surfaces-config', '/api/activity-log', '/api/automation/', '/api/dlive/')):
         return True
     if p == '/api/client-errors':
@@ -7628,7 +7630,10 @@ def api_upcoming_triggers():
 @app.route('/calendar')
 @require_page('page:calendar', 'Schedule')
 def calendar_page():
-    return render_template('calendar.html')
+    from datetime import datetime
+    local = datetime.now().astimezone()
+    return render_template('calendar.html', calendar_today=local.date().isoformat(),
+                           calendar_timezone=str(local.tzinfo))
 
 
 @app.route('/surface-controls')
@@ -10247,20 +10252,21 @@ def _replace_button_url_everywhere(old_url: str, new_url: str) -> dict:
         except Exception:
             cfg = {}
         events_file = cfg.get('EVENTS_FILE', storage.DEFAULT_EVENTS_FILE)
-        events = storage.load_events(events_file)
-        replaced = 0
-        for e in events or []:
-            for trig in getattr(e, 'times', []) or []:
-                try:
-                    cur = getattr(trig, 'buttonURL', '')
-                    if cur == old_url or (old_pattern and cur == old_pattern):
-                        trig.buttonURL = new_url
-                        replaced += 1
-                except Exception:
-                    pass
-        if replaced:
-            storage.save_events(events, events_file)
-        out['events_updated'] = replaced
+        with storage.event_lock:
+            events = storage.load_events(events_file)
+            replaced = 0
+            for e in events or []:
+                for trig in getattr(e, 'times', []) or []:
+                    try:
+                        cur = getattr(trig, 'buttonURL', '')
+                        if cur == old_url or (old_pattern and cur == old_pattern):
+                            trig.buttonURL = new_url
+                            replaced += 1
+                    except Exception:
+                        pass
+            if replaced:
+                storage.save_events(events, events_file)
+            out['events_updated'] = replaced
     except Exception:
         pass
 
@@ -10659,6 +10665,12 @@ def api_ui_events():
         cfg = utils.get_config()
         events_file = cfg.get('EVENTS_FILE', storage.DEFAULT_EVENTS_FILE)
         events = storage.load_events(events_file)
+        if 'month' in request.args:
+            from package.apps.calendar.planning import month_preview
+            try:
+                return jsonify(month_preview(events, request.args['month']))
+            except (ValueError, TypeError):
+                return jsonify(ok=False, error='Use a month in YYYY-MM format'), 400
         out = []
         for e in events:
             out.append({
@@ -10668,6 +10680,9 @@ def api_ui_events():
                 'time': e.time.strftime('%H:%M:%S'),
                 'repeating': e.repeating,
                 'active': getattr(e, 'active', True),
+                'day': e.day.name,
+                'end_date': e.end_date.isoformat() if e.end_date else None,
+                'skipped_dates': [value.isoformat() for value in e.skipped_dates],
                 'times': [
                     {
                         'minutes': t.minutes,
@@ -10680,6 +10695,7 @@ def api_ui_events():
                         'api': getattr(t, 'api', None) if str(getattr(t, 'actionType', 'companion') or 'companion').lower() == 'api' else None,
                         'timer': getattr(t, 'timer', None) if str(getattr(t, 'actionType', 'companion') or 'companion').lower() == 'timer' else None,
                         'preset_action': getattr(t, 'preset_action', None),
+                        'atem_audio': getattr(t, 'atem_audio', None),
                     }
                     for t in e.times
                 ],
@@ -10690,7 +10706,7 @@ def api_ui_events():
         resp.headers['Pragma'] = 'no-cache'
         return resp
     except Exception:
-        return jsonify([])
+        return jsonify(ok=False, error='Schedule unavailable; check the events file'), 503
 
 
 from personal_mixes import CONFIG_KEYS as _PERSONAL_MIX_CONFIG_KEYS, is_protected_key as _personal_mix_protected_key
@@ -16787,7 +16803,11 @@ def api_videohub_route():
     return jsonify({'ok': True, 'output': output_n, 'input': input_n, 'monitor': monitor, 'zero_based': zero_based})
 
 
+from package.apps.calendar.storage import event_transaction as _calendar_transaction
+
+
 @app.route('/api/events/<int:ident>', methods=['DELETE'])
+@_calendar_transaction
 def api_delete_event_ui(ident: int):
     """Allow the web UI to delete an event from the configured EVENTS_FILE.
 
@@ -16854,6 +16874,8 @@ def api_get_event_ui(ident: int):
             'time': e.time.strftime('%H:%M:%S'),
             'repeating': e.repeating,
             'active': getattr(e, 'active', True),
+            'end_date': e.end_date.isoformat() if e.end_date else None,
+            'skipped_dates': [value.isoformat() for value in e.skipped_dates],
             'day': getattr(e, 'day').name if getattr(e, 'day', None) is not None else 'Monday',
             'times': [
                 {
@@ -16867,6 +16889,7 @@ def api_get_event_ui(ident: int):
                     'api': getattr(t, 'api', None) if str(getattr(t, 'actionType', 'companion') or 'companion').lower() == 'api' else None,
                     'timer': getattr(t, 'timer', None) if str(getattr(t, 'actionType', 'companion') or 'companion').lower() == 'timer' else None,
                     'preset_action': getattr(t, 'preset_action', None),
+                    'atem_audio': getattr(t, 'atem_audio', None),
                 }
                 for t in e.times
             ],
@@ -16880,12 +16903,15 @@ def api_get_event_ui(ident: int):
 
 
 @app.route('/api/events/<int:ident>', methods=['PUT'])
+@_calendar_transaction
 def api_update_event_ui(ident: int):
     """Update an existing event (from the UI) and persist to EVENTS_FILE."""
     try:
-        body = request.get_json() or {}
-    except Exception:
-        return jsonify({'ok': False, 'error': 'invalid json'}), 400
+        from package.apps.calendar.planning import validate_event_body
+        body = request.get_json()
+        validate_event_body(body)
+    except Exception as error:
+        return jsonify({'ok': False, 'error': str(error)}), 400
 
     try:
         from package.apps.calendar import storage
@@ -16901,6 +16927,16 @@ def api_update_event_ui(ident: int):
         if not matching:
             return jsonify({'ok': False, 'error': 'Event not found'}), 404
         ev = matching[0]
+        from package.apps.calendar.planning import change_occurrence, date_options
+        if 'occurrence' in body:
+            if set(body) != {'occurrence'}:
+                return jsonify(ok=False, error='Change one occurrence separately from the series'), 400
+            change_occurrence(ev, body['occurrence'])
+            storage.save_events(events, events_file)
+            log_event('calendar.occurrence.update', f"Updated occurrence of '{ev.name}'",
+                      source='web', status='success', target_type='calendar_event', target_id=ident,
+                      details=body['occurrence'])
+            return jsonify(ok=True, id=ident)
 
         name = body.get('name', ev.name)
         day = body.get('day', ev.day.name if getattr(ev, 'day', None) is not None else 'Monday')
@@ -16912,6 +16948,10 @@ def api_update_event_ui(ident: int):
         from datetime import datetime
         date_obj = datetime.strptime(date_str, '%Y-%m-%d').date()
         time_obj = datetime.strptime(time_str, '%H:%M:%S').time() if len(time_str.split(':'))==3 else datetime.strptime(time_str, '%H:%M').time()
+
+        end_date = date_options(body, date_obj, ev.end_date)
+        if day not in WeekDay.__members__:
+            raise ValueError('Choose a valid weekday')
 
         # Support partial updates (e.g., toggling active) without requiring the
         # client to resend the full trigger list.
@@ -16980,6 +17020,7 @@ def api_update_event_ui(ident: int):
         ev.repeating = repeating
         ev.active = active
         ev.times = times
+        ev.end_date = end_date
 
         storage.save_events(events, events_file)
         try:
@@ -17007,17 +17048,22 @@ def api_update_event_ui(ident: int):
         except Exception:
             pass
         return jsonify({'ok': True, 'id': ident})
+    except (ValueError, TypeError, KeyError) as e:
+        return jsonify(ok=False, error=str(e)), 400
     except Exception as e:
         return jsonify({'ok': False, 'error': str(e)}), 500
 
 
 @app.route('/api/ui/events', methods=['POST'])
+@_calendar_transaction
 def api_create_event_ui():
     """Create an event from the UI and persist to the configured EVENTS_FILE."""
     try:
-        body = request.get_json() or {}
-    except Exception:
-        return jsonify({'ok': False, 'error': 'invalid json'}), 400
+        from package.apps.calendar.planning import validate_event_body
+        body = request.get_json()
+        validate_event_body(body, create=True)
+    except Exception as error:
+        return jsonify({'ok': False, 'error': str(error)}), 400
 
     try:
         # require storage and models
@@ -17049,6 +17095,10 @@ def api_create_event_ui():
         date_obj = datetime.strptime(date_str, '%Y-%m-%d').date()
         time_obj = datetime.strptime(time_str, '%H:%M:%S').time() if len(time_str.split(':'))==3 else datetime.strptime(time_str, '%H:%M').time()
 
+        from package.apps.calendar.planning import date_options
+        end_date = date_options(body, date_obj)
+        if day not in WeekDay.__members__:
+            raise ValueError('Choose a valid weekday')
         times = []
         import re as _re
         for t in body.get('times', []):
@@ -17102,7 +17152,7 @@ def api_create_event_ui():
                 )
             )
 
-        ev = Event(name, new_id, WeekDay[day] if day in WeekDay.__members__ else WeekDay.Monday, date_obj, time_obj, repeating, times, active)
+        ev = Event(name, new_id, WeekDay[day], date_obj, time_obj, repeating, times, active, end_date=end_date)
         events.append(ev)
         storage.save_events(events, events_file)
         try:
@@ -17127,6 +17177,8 @@ def api_create_event_ui():
         except Exception:
             pass
         return jsonify({'ok': True, 'id': new_id})
+    except (ValueError, TypeError, KeyError) as e:
+        return jsonify(ok=False, error=str(e)), 400
     except Exception as e:
         return jsonify({'ok': False, 'error': str(e)}), 500
 
