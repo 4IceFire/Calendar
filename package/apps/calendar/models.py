@@ -106,6 +106,8 @@ class Event:
         repeating: bool,
         times: List["TimeOfTrigger"],
         active: bool = True,
+        end_date: date | None = None,
+        skipped_dates: List[date] | None = None,
     ) -> None:
         self.name = name
         # primary key id (may be None for older records until storage assigns one)
@@ -116,6 +118,15 @@ class Event:
         self.repeating = repeating
         self.active = active
         self.times = times
+        self.end_date = end_date
+        self.skipped_dates = list(skipped_dates or [])
+
+    def occurs_on(self, value: date, *, include_skipped: bool = False) -> bool:
+        """Installation-local event dates; exceptions belong to the start date, not cue due dates."""
+        if value < self.date or (self.end_date is not None and value > self.end_date):
+            return False
+        matches = value.isoweekday() == self.day.value if self.repeating else value == self.date
+        return matches and (include_skipped or value not in self.skipped_dates)
 
     def __str__(self) -> str:
         idpart = f"#{self.id} " if getattr(self, "id", None) is not None else ""

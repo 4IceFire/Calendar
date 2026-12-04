@@ -33,6 +33,12 @@ The Companion client posts to:
 
 `http://<companion_ip>:<companion_port>/api/location/<page>/<row>/<column>/press`
 
+## Calendar-style Schedule
+
+**Schedule** provides month navigation and a selected-date agenda on desktop and phone. Create one-off specials or weekly series with an optional inclusive end date; skip/reinstate an individual date without pausing the series. Skipped/paused entries stay visible. Same-start-time overlaps warn without cancelling either event. Dates use the installation's local timezone, not the browser's timezone. Existing event IDs, trigger targets and action editor remain in use.
+
+See [Schedule operator guide and isolated verification](docs/calendar-scheduling.md) for the workflow, exception semantics, API fields, recovery and test commands. Navigation and previews never execute actions. Do not run a second CLI scheduler alongside the Web UI.
+
 ## Requirements
 
 - Windows/macOS/Linux

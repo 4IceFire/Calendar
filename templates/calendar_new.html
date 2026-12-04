@@ -1,26 +1,27 @@
 {% extends 'base.html' %}
 
 {% set page_title = 'Create Event' %}
+{% block scripts %}<link rel="stylesheet" href="{{ static_asset('calendar.css') }}">{% endblock %}
 
 {% block content %}
 <div class="tdeck-soft rounded-3 p-3">
 <form id="event-form">
   <div class="mb-3">
-    <label class="form-label">Name</label>
-    <input name="name" class="form-control" required>
+    <label class="form-label" for="event-name">Name</label>
+    <input id="event-name" name="name" class="form-control" required>
   </div>
   <div class="row">
     <div class="col-md-3 mb-3">
-      <label class="form-label">Date</label>
-      <input type="date" name="date" class="form-control" required>
+      <label class="form-label" for="event-date">Date / series start</label>
+      <input id="event-date" type="date" name="date" class="form-control" required>
     </div>
     <div class="col-md-3 mb-3">
-      <label class="form-label">Time</label>
-      <input type="time" name="time" class="form-control" required>
+      <label class="form-label" for="event-time">Time</label>
+      <input id="event-time" type="time" name="time" class="form-control" required>
     </div>
     <div class="col-md-3 mb-3">
-      <label class="form-label">Day</label>
-      <select name="day" class="form-select">
+      <label class="form-label" for="event-day">Repeat on</label>
+      <select id="event-day" name="day" class="form-select">
         <option>Monday</option>
         <option>Tuesday</option>
         <option>Wednesday</option>
@@ -31,11 +32,16 @@
       </select>
     </div>
     <div class="col-md-3 mb-3">
-      <label class="form-label">Repeating</label>
-      <select name="repeating" class="form-select"><option value="false">No</option><option value="true">Yes</option></select>
+      <label class="form-label" for="event-repeating">Repeats</label>
+      <select id="event-repeating" name="repeating" class="form-select"><option value="false">Does not repeat (one-off)</option><option value="true">Weekly on selected day</option></select>
     </div>
   </div>
 
+  <div class="mb-3">
+    <label class="form-label" for="event-end">End date (optional, inclusive)</label>
+    <input id="event-end" type="date" name="end_date" class="form-control" style="max-width:320px">
+    <p class="small text-muted mt-2">Edits apply to the whole series. Skip or reinstate individual dates from Schedule. Saved exceptions stay attached to their original dates, even if the series changes. Times use the installation’s local timezone. Skipping never undoes cues that have already run.</p>
+  </div>
   <h4>Triggers</h4>
   <div class="mb-2 d-flex flex-wrap gap-2 align-items-center">
     <select id="trigger-template-select" class="form-select form-select-sm" style="max-width:360px">
@@ -55,7 +61,8 @@
     <label class="form-check-label" for="activeCheck">Active</label>
   </div>
   <div class="mb-3">
-    <button class="btn btn-primary" type="submit">Create Event</button>
+    <div id="event-feedback" role="status" aria-live="polite" class="mb-2 text-body"></div>
+    <button class="btn btn-primary" type="submit" disabled>Create Event</button>
     <a class="btn btn-link" href="/calendar">Cancel</a>
   </div>
 </form>
@@ -364,6 +371,13 @@ function newTriggerRow(templates, timerPresets, atemAudioSources){
 
 document.addEventListener('DOMContentLoaded', async ()=>{
   let editId = null;
+  let editorLoaded = false;
+  const selectedDate = new URLSearchParams(location.search).get('date');
+  if(/^\d{4}-\d{2}-\d{2}$/.test(selectedDate || '')){
+    document.querySelector('input[name="date"]').value = selectedDate;
+    const weekdays = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+    document.querySelector('select[name="day"]').value = weekdays[new Date(selectedDate + 'T12:00:00Z').getUTCDay()];
+  }
   const templates = await loadButtonTemplates();
   const timerPresets = await loadTimerPresets();
   const atemAudioSources = await loadAtemAudioSources();
@@ -569,6 +583,7 @@ document.addEventListener('DOMContentLoaded', async ()=>{
         // fill form fields
         document.querySelector('input[name="name"]').value = ev.name || '';
         document.querySelector('input[name="date"]').value = ev.date || '';
+        document.querySelector('input[name="end_date"]').value = ev.end_date || '';
         document.querySelector('input[name="time"]').value = ev.time || '';
         const daySel = document.querySelector('select[name="day"]'); if(daySel) daySel.value = ev.day || 'Monday';
         const repSel = document.querySelector('select[name="repeating"]'); if(repSel) repSel.value = ev.repeating ? 'true' : 'false';
@@ -637,9 +652,11 @@ document.addEventListener('DOMContentLoaded', async ()=>{
           }
           container.appendChild(row);
         }
-      }
-    }catch(e){ console.error('Failed loading event for edit', e); }
-  }
+        editorLoaded = true;
+      }else{ throw new Error('Unable to load this event'); }
+    }catch(e){ document.getElementById('event-feedback').textContent = 'Event not loaded. Refresh to retry; saving is disabled.'; }
+  }else{ editorLoaded = true; }
+  document.querySelector('button[type="submit"]').disabled = !editorLoaded;
 
   // Enable "Save As Template" only when editing an existing event.
   if(saveTplBtn) saveTplBtn.disabled = !editId;
@@ -882,20 +899,26 @@ document.addEventListener('DOMContentLoaded', async ()=>{
     }
 
     const active = document.getElementById('activeCheck').checked === true;
-    const payload = {name, date, time, day, repeating, active: active, times};
+    if(!editorLoaded) return;
+    const payload = {name, date, time, day, repeating, active: active, times, end_date: formData.get('end_date') || null};
+    const submit = form.querySelector('button[type="submit"]');
+    submit.disabled = true;
+    const feedback = document.getElementById('event-feedback');
+    feedback.textContent = 'Saving…';
     try{
       let url = '/api/ui/events';
       let method = 'POST';
       if(typeof editId !== 'undefined' && editId){ url = '/api/events/' + encodeURIComponent(editId); method = 'PUT'; }
       const resp = await fetch(url, {method:method, headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
       if(resp.ok){
-        alert(editId ? 'Saved' : 'Created');
-        window.location.href = '/calendar';
+        const returnDate = /^\d{4}-\d{2}-\d{2}$/.test(selectedDate || '') ? selectedDate : date;
+        window.location.href = '/calendar?month=' + returnDate.slice(0,7) + '&date=' + returnDate;
       }else{
-        const txt = await resp.text();
-        alert((editId ? 'Save' : 'Create') + ' failed: ' + txt);
+        const result = await resp.json();
+        feedback.textContent = 'Not saved: ' + (result.error || 'Unable to save event');
+        submit.disabled = false;
       }
-    }catch(e){ console.error(e); alert((editId ? 'Save' : 'Error creating') + ' event'); }
+    }catch(e){ feedback.textContent = 'Save not confirmed. Check Schedule before retrying.'; submit.disabled = false; }
   });
 });
 </script>

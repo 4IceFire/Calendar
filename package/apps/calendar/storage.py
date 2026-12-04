@@ -4,6 +4,8 @@ import os
 import threading
 import time as t
 import uuid
+import tempfile
+from functools import wraps
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List
@@ -18,6 +20,34 @@ DEFAULT_EVENTS_FILE = "events.json"
 # Use load_events_safe()/load_events() for fresh reads instead of relying on
 # an import-time cache.
 events: List[Event] = []
+# Serialize in-process read/modify/write and scheduler admission (not cross-process).
+event_lock = threading.RLock()
+
+
+def event_transaction(function):
+    @wraps(function)
+    def locked(*args, **kwargs):
+        with event_lock:
+            return function(*args, **kwargs)
+    return locked
+
+
+def _write_events_data(path, data):
+    destination = Path(path)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=destination.resolve().parent,
+                                         prefix=destination.name + '.', suffix='.tmp', delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(data, stream, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 _events_cache_lock = threading.RLock()
 _events_cache: dict[str, dict[str, Any]] = {}
 
@@ -49,6 +79,7 @@ def _copy_events_list(value: list[Event]) -> list[Event]:
         return list(value or [])
 
 
+@event_transaction
 def load_events_safe(path: str = DEFAULT_EVENTS_FILE, retries: int = 10, delay: float = 0.05) -> List[Event]:
     cache_key = _cache_key(path)
     current_mtime = _file_mtime_ns(path)
@@ -65,13 +96,14 @@ def load_events_safe(path: str = DEFAULT_EVENTS_FILE, retries: int = 10, delay: 
             with open(path, "r", encoding="utf-8") as f:
                 events_data = json.load(f)
             if not isinstance(events_data, list):
-                events_data = []
+                raise ValueError('Events storage must contain a list')
 
             # We must construct TimeOfTrigger properly using strings -> TypeofTime
             # Do the conversion without importing TypeofTime here to avoid circulars; import locally
             from package.apps.calendar.models import TypeofTime, WeekDay
 
             loaded_events: List[Event] = []
+            changed = False
 
             # determine next id to assign when missing
             max_id = 0
@@ -93,7 +125,10 @@ def load_events_safe(path: str = DEFAULT_EVENTS_FILE, retries: int = 10, delay: 
                     enabled = True
                     trig_name = str(trig.get("name") or "").strip()
                     trig_uid = str(trig.get("uid") or "").strip()
-                    trig_uid = trig_uid or None
+                    if not trig_uid:
+                        trig_uid = str(uuid.uuid4())
+                        trig['uid'] = trig_uid
+                        changed = True
                     try:
                         if "enabled" in trig:
                             enabled = bool(trig.get("enabled"))
@@ -181,6 +216,7 @@ def load_events_safe(path: str = DEFAULT_EVENTS_FILE, retries: int = 10, delay: 
                     max_id += 1
                     ev_id = max_id
                     ev["id"] = ev_id
+                    changed = True
 
                 loaded_events.append(
                     Event(
@@ -192,11 +228,12 @@ def load_events_safe(path: str = DEFAULT_EVENTS_FILE, retries: int = 10, delay: 
                         ev.get("repeating", False),
                         times,
                         ev.get("active", True),
+                        datetime.strptime(ev["end_date"], "%Y-%m-%d").date() if ev.get("end_date") else None,
+                        [datetime.strptime(value, "%Y-%m-%d").date() for value in ev.get("skipped_dates", [])],
                     )
                 )
 
             # Merge defaults back into the file if necessary
-            changed = False
             for ev in events_data:
                 if not isinstance(ev, dict):
                     continue
@@ -261,8 +298,7 @@ def load_events_safe(path: str = DEFAULT_EVENTS_FILE, retries: int = 10, delay: 
             wrote_back = False
             if changed:
                 try:
-                    with open(path, "w", encoding="utf-8") as wf:
-                        json.dump(events_data, wf, indent=2)
+                    _write_events_data(path, events_data)
                     _dbg(f"Updated events file with defaults: {path}")
                     wrote_back = True
                 except Exception:
@@ -298,6 +334,7 @@ def load_events(path: str = DEFAULT_EVENTS_FILE) -> List[Event]:
     return load_events_safe(path)
 
 
+@event_transaction
 def save_events(events_list: List[Event], path: str = DEFAULT_EVENTS_FILE) -> None:
     events_data = []
     for event in events_list:
@@ -309,6 +346,8 @@ def save_events(events_list: List[Event], path: str = DEFAULT_EVENTS_FILE) -> No
             "time": event.time.strftime("%H:%M:%S"),
             "repeating": event.repeating,
             "active": getattr(event, "active", True),
+            "end_date": event.end_date.isoformat() if event.end_date else None,
+            "skipped_dates": [value.isoformat() for value in event.skipped_dates],
             "times": [
                 trig.to_dict() if hasattr(trig, "to_dict") else {
                     "minutes": trig.minutes,
@@ -321,8 +360,7 @@ def save_events(events_list: List[Event], path: str = DEFAULT_EVENTS_FILE) -> No
         }
         events_data.append(event_dict)
 
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(events_data, f, indent=2)
+    _write_events_data(path, events_data)
     with _events_cache_lock:
         _events_cache[_cache_key(path)] = {
             "mtime_ns": _file_mtime_ns(path),
