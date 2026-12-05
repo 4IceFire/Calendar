@@ -180,6 +180,7 @@ class VideoHubIgnoreApiTests(unittest.TestCase):
         manager = MediaRoutingManager(get_config=lambda: self.cfg, get_media_manager=lambda: media,
             read_videohub=lambda: {'input_count': 8, 'output_count': 4, 'routing': self.hub.routing[:]},
             route_videohub=lambda o, i: self.hub.routing.__setitem__(o - 1, i))
+        manager._captured_videohub_client = self.hub
         store = Mock(); store.get.return_value = item
         library = Mock(); library.get.return_value = {'temporary': False}
         with patch.object(self.webui, '_get_routing_preset_store', return_value=store), \

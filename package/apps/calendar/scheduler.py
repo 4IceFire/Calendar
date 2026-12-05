@@ -620,14 +620,17 @@ class ClockScheduler:
         if action_type in ("videohub_preset", "routing_preset"):
             selection = getattr(job.trigger, "preset_action", None) or {}
             if action_type == "videohub_preset":
-                try:
-                    preset = int(selection['preset'])
-                    if preset < 1:
-                        return False
-                except (KeyError, TypeError, ValueError):
+                if (not isinstance(selection, dict) or set(selection) != {'preset'}
+                        or type(selection.get('preset')) is not int or selection['preset'] < 1):
                     return False
-                ok = self._execute_internal_api_action({
-                    "method": "POST", "path": f"/api/videohub/presets/{preset}/apply"}, job)
+                if self._internal_action_executor is not None:
+                    ok = bool(self._internal_action_executor(
+                        {"actionType": "videohub_preset", "preset_action": dict(selection)}, job))
+                else:
+                    # Separate-process recovery retains ordinary token authority,
+                    # never the private typed image capability.
+                    ok = self._execute_internal_api_action({
+                        "method": "POST", "path": f"/api/videohub/presets/{selection['preset']}/apply"}, job)
             else:
                 # This capability is deliberately unavailable through HTTP or
                 # generic API triggers. Only a typed scheduler job can invoke it.
@@ -636,7 +639,8 @@ class ClockScheduler:
             _activity_log_scheduler_event(
                 action="scheduler.trigger." + action_type,
                 summary=f"Scheduled {action_type.replace('_', ' ')} {'accepted' if ok else 'failed'} for '{job.event.name}'",
-                status="success" if ok else "failure", job=job, details=selection)
+                status=("info" if action_type == "videohub_preset" else "success") if ok else "failure",
+                job=job, details=selection)
             return ok
         if action_type == "api":
             api = getattr(job.trigger, "api", None)
