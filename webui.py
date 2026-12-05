@@ -8114,6 +8114,12 @@ def _active_media_job():
         job = _media_routing_instance.active_job()
         if job:
             return job
+    # Batch managers are separate from ordinary display history, but their
+    # reservations must remain visible to media/configuration busy checks.
+    for _, _, manager in tuple(_videohub_image_jobs.values()):
+        job = manager.active_job()
+        if job:
+            return job
     return peek_atem_media_job() or {}
 
 
@@ -8358,13 +8364,17 @@ def _get_media_routing_manager(*, refresh=False, snapshot=None):
                     raise RuntimeError('VideoHub did not confirm the selected output')
                 _invalidate_videohub_state_snapshot(output_idx=output - 1, input_idx=input_ - 1)
 
-            _media_routing_instance = MediaRoutingManager(
+            manager = MediaRoutingManager(
                 get_config=lambda: copy.deepcopy(cfg),
                 get_media_manager=media,
                 read_videohub=lambda: client().get_routing_state_strict(), route_videohub=route)
-            _media_routing_instance._config_key = config_key
+            manager._config_key = config_key
             if snapshot is not None:
-                _media_routing_instance._captured_videohub_client = captured_client
+                # Batch jobs retain their own captured clients and owner-scoped
+                # history; do not evict the ordinary display job history.
+                manager._captured_videohub_client = captured_client
+                return manager
+            _media_routing_instance = manager
         return _media_routing_instance
 
 
