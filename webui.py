@@ -5448,9 +5448,42 @@ for p in (TRIGGER_TEMPLATES, BUTTON_TEMPLATES):
         p.write_text('[]', encoding='utf-8')
 
 
+_SCHEDULED_VIDEOHUB_APPLY = object()
+
+
+def _scheduled_videohub_selection(payload, job):
+    """Validate the private typed job, not HTTP/client-provided scheduler fields.
+
+    The scheduler's saved-event admission precedes this boundary. Require the
+    actual admitted event/trigger relationship again before minting authority.
+    """
+    from package.apps.calendar.models import Event, TimeOfTrigger, TriggerJob
+    selection = payload.get('preset_action')
+    if (set(payload) != {'actionType', 'preset_action'}
+            or not isinstance(job, TriggerJob) or not isinstance(job.event, Event)
+            or not isinstance(job.trigger, TimeOfTrigger)
+            or type(job.trigger_index) is not int or job.trigger_index < 0
+            or job.trigger_index >= len(job.event.times)
+            or job.event.times[job.trigger_index] is not job.trigger
+            or not job.event.active or not job.trigger.enabled
+            or job.trigger.actionType != 'videohub_preset'
+            or not isinstance(selection, dict) or set(selection) != {'preset'}
+            or type(selection.get('preset')) is not int or selection['preset'] < 1
+            or selection != job.trigger.preset_action
+            or type((job.trigger.preset_action or {}).get('preset')) is not int):
+        return None
+    return selection['preset']
+
+
 def _execute_scheduler_internal_action(action: dict, job=None) -> bool:
     """Dispatch a Calendar action inside this process without API credentials."""
     payload = action if isinstance(action, dict) else {}
+    typed_preset = None
+    if payload.get('actionType') == 'videohub_preset':
+        typed_preset = _scheduled_videohub_selection(payload, job)
+        if typed_preset is None:
+            return False
+        payload = {'method': 'POST', 'path': f'/api/videohub/presets/{typed_preset}/apply'}
     if payload.get('actionType') == 'routing_preset':
         trigger = getattr(job, 'trigger', None)
         if (getattr(trigger, 'actionType', None) != 'routing_preset'
@@ -5478,10 +5511,28 @@ def _execute_scheduler_internal_action(action: dict, job=None) -> bool:
     try:
         with app.test_request_context(path, **request_args):
             g._tdeck_scheduler_principal = marker
+            if typed_preset is not None:
+                g._scheduled_videohub_apply = _SCHEDULED_VIDEOHUB_APPLY
+                g._scheduled_videohub_preset_id = typed_preset
+                g._scheduled_videohub_context = {
+                    'event_id': job.event.id, 'trigger_index': job.trigger_index,
+                    'trigger_uid': job.trigger.uid, 'due': job.due.isoformat()}
             response = app.full_dispatch_request()
             result = response.get_json(silent=True)
-            return (200 <= int(response.status_code) < 300
-                    and not (isinstance(result, dict) and result.get('ok') is False))
+            ok = (200 <= int(response.status_code) < 300
+                  and not (isinstance(result, dict) and result.get('ok') is False))
+            if typed_preset is not None and not ok:
+                # Do not copy arbitrary server responses/bodies into the log.
+                code = {400: 'invalid_preset_or_image', 401: 'unauthorized',
+                        403: 'forbidden', 404: 'not_found', 409: 'busy',
+                        413: 'too_large', 429: 'rate_limited'}.get(response.status_code, 'dispatch_failed')
+                log_event('scheduler.videohub.rejected', 'Scheduled VideoHub preset could not start',
+                          source='scheduler', status='failure', actor_user_id=None,
+                          actor_username='Scheduler', actor_display='Scheduler',
+                          target_type='videohub_preset', target_id=typed_preset,
+                          details={**g._scheduled_videohub_context, 'preset_id': typed_preset,
+                                   'http_status': response.status_code, 'code': code})
+            return ok
     except Exception:
         logging.getLogger('calendar').exception(
             'In-process scheduler action dispatch failed for %s %s', method, path
@@ -8268,15 +8319,15 @@ def _media_api_failure(action: str, error: Exception, status_code: int = 400):
     return jsonify({'ok': False, 'error': message}), status_code
 
 
-def _get_media_routing_manager(*, refresh=False):
+def _get_media_routing_manager(*, refresh=False, snapshot=None):
     from media_routing import MediaRoutingManager
     from atem_media import get_atem_media_manager
     global _media_routing_instance
     with _media_routing_lock:
-        cfg = copy.deepcopy(utils.get_config())
+        cfg = copy.deepcopy(snapshot if snapshot is not None else utils.get_config())
         config_key = json.dumps({key: value for key, value in cfg.items()
                                 if key.startswith(('atem_', 'videohub_'))}, sort_keys=True)
-        if (_media_routing_instance is None or
+        if (snapshot is not None or _media_routing_instance is None or
                 (refresh and getattr(_media_routing_instance, '_config_key', '') != config_key
                  and not _media_routing_instance.active_job())):
             def client():
@@ -8287,6 +8338,19 @@ def _get_media_routing_manager(*, refresh=False):
                     raise ValueError('Media display has not been set up. Ask your team administrator.')
                 return vh
 
+            if snapshot is not None:
+                from atem_media import BusyError
+                if _media_routing_instance is not None and _media_routing_instance.active_job():
+                    raise BusyError('Another image display is running.')
+                # Resolve endpoint-bound objects before queuing, never from a
+                # mutable global factory or library root in the worker.
+                captured_client = client()
+                captured_media = get_atem_media_manager(cfg, _get_media_library())
+                client = lambda: captured_client
+                media = lambda: captured_media
+            else:
+                media = lambda: get_atem_media_manager(cfg, _get_media_library())
+
             def route(output, input_):
                 vh = client()
                 vh.route_video_output(output=output - 1, input_=input_ - 1)
@@ -8296,9 +8360,11 @@ def _get_media_routing_manager(*, refresh=False):
 
             _media_routing_instance = MediaRoutingManager(
                 get_config=lambda: copy.deepcopy(cfg),
-                get_media_manager=lambda: get_atem_media_manager(cfg, _get_media_library()),
+                get_media_manager=media,
                 read_videohub=lambda: client().get_routing_state_strict(), route_videohub=route)
             _media_routing_instance._config_key = config_key
+            if snapshot is not None:
+                _media_routing_instance._captured_videohub_client = captured_client
         return _media_routing_instance
 
 
@@ -13409,6 +13475,11 @@ _videohub_image_jobs = {}
 
 def _videohub_image_principal(*, allow_token=False):
     principal = getattr(g, 'api_principal', {})
+    if (allow_token and principal.get('type') == 'scheduler'
+            and getattr(g, '_scheduled_videohub_apply', None) is _SCHEDULED_VIDEOHUB_APPLY
+            and request.method == 'POST'
+            and request.path == f"/api/videohub/presets/{g._scheduled_videohub_preset_id}/apply"):
+        return {**principal, 'constraints': {'videohub_presets': [g._scheduled_videohub_preset_id]}}
     if allow_token and principal.get('type') == 'service_token':
         # Job reads require control scope too, never the generic read scope.
         if not token_allows(principal.get('scopes', []), 'videohub', read_only=False):
@@ -13508,30 +13579,51 @@ def _apply_videohub_images(app_inst, cfg, preset):
                       for r in preset.routes if r.routing_preset is not None]
         numeric = VideohubPreset(preset.id, preset.name,
                                 [r for r in preset.routes if r.routing_preset is None], preset.locked)
-        owner = _videohub_image_owner()
-        actor = ({'actor_user_id': None,
+        scheduled = principal is not None and principal.get('type') == 'scheduler'
+        context = (copy.deepcopy(g._scheduled_videohub_context) if scheduled else {})
+        owner = (('scheduler', context['event_id'], context['trigger_uid'], context['due'])
+                 if scheduled else _videohub_image_owner())
+        actor = ({'actor_user_id': None, 'actor_username': 'Scheduler',
+                  'actor_display': 'Scheduler', 'source': 'scheduler'} if scheduled else
+                 {'actor_user_id': None,
                   'actor_username': f"token:{principal['id']}:{principal['name']}",
                   'actor_display': f"Service token: {principal['name']}", 'source': 'companion'}
                  if principal is not None else {**capture_activity_actor(), 'source': 'web'})
-        manager = _get_media_routing_manager(refresh=True)
+        manager = _get_media_routing_manager(refresh=True, snapshot=cfg)
 
         def completed(job):
             _invalidate_videohub_state_snapshot()
             if job['status'] == 'succeeded':
                 _home_set_last_videohub_preset(preset_id=preset.id)
-            log_event('videohub.preset.apply', f"VideoHub preset #{preset.id}: {job['message']}",
+            details = {**_public_videohub_image_job(job), **context, 'preset_id': preset.id}
+            message = job['message']
+            if scheduled:
+                # Hardware/server exceptions are not trusted log text. Preserve
+                # correlated outcome and conservative partial state, not bodies.
+                details = {key: details[key] for key in
+                           ('id', 'status', 'imagesCompleted', 'event_id', 'trigger_index',
+                            'trigger_uid', 'due', 'preset_id')}
+                details.update(code=job.get('code', 'completed'), partial=job.get('partial', False))
+                message = ('Completed' if job['status'] == 'succeeded' else
+                           'Stopped; earlier outputs may have changed' if job.get('partial') else
+                           'Rejected before route or image writes')
+            log_event('videohub.preset.apply', f"VideoHub preset #{preset.id}: {message}",
                       status='success' if job['status'] == 'succeeded' else 'failure',
                       target_type='videohub_preset', target_id=preset.id,
-                      details=_public_videohub_image_job(job), **actor)
+                      details=details, **actor)
 
         job = manager.display_batch(selections,
-            before_routes=lambda: app_inst._apply_routes(cfg, numeric) if numeric.routes else None,
-            on_complete=completed)
+            before_routes=lambda: app_inst._apply_routes(
+                cfg, numeric, client=manager._captured_videohub_client) if numeric.routes else None,
+            on_complete=completed,
+            planned_routes=[(r.output, r.input) for r in numeric.routes
+                            if r.input is not None and not r.monitoring])
         _videohub_image_jobs[job['id']] = (owner, copy.deepcopy(preset), manager)
         while len(_videohub_image_jobs) > 32:
             _videohub_image_jobs.pop(next(iter(_videohub_image_jobs)))
     log_event('videohub.preset.queued', f'Queued VideoHub preset #{preset.id}', status='info',
-              target_type='videohub_preset', target_id=preset.id, **actor)
+              target_type='videohub_preset', target_id=preset.id,
+              details={**context, 'preset_id': preset.id, 'job_id': job['id']}, **actor)
     return jsonify(ok=True, job=_public_videohub_image_job(job)), 202
 
 
@@ -13633,6 +13725,11 @@ def api_videohub_presets_apply(preset_id: int):
             pass
         return jsonify({'ok': False, 'error': 'preset not found'}), 404
     except Exception as e:
+        if getattr(g, '_scheduled_videohub_apply', None) is _SCHEDULED_VIDEOHUB_APPLY:
+            # The typed dispatcher records bounded status/code and correlation.
+            # Never turn a backend exception into scheduler audit text.
+            return _api_json_error(400, 'invalid_preset_or_image',
+                                   'The scheduled preset or image could not be applied.')
         try:
             log_event(
                 'videohub.preset.apply',

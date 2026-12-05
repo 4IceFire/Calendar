@@ -69,10 +69,10 @@ class CompanionImageTests(fixture.VideoHubIgnoreApiTests):
         _, headers = self.token()
         captured = []
         original = self.backend._apply_routes
-        def numeric(cfg, preset):
+        def numeric(cfg, preset, **kwargs):
             self.cfg['videohub_ip'] = '192.0.2.99'
             captured.append(copy.deepcopy(cfg))
-            return original(cfg, preset)
+            return original(cfg, preset, **kwargs)
         with patch.object(self.backend, '_apply_routes', side_effect=numeric):
             response = self.other.post(self.path, headers=headers)
             self.assertEqual(response.status_code, 202)

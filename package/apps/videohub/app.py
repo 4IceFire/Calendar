@@ -147,7 +147,7 @@ class VideohubApp(AppBase):
 
         return self._apply_routes(cfg, preset)
 
-    def _apply_routes(self, cfg: dict, preset: VideohubPreset) -> dict:
+    def _apply_routes(self, cfg: dict, preset: VideohubPreset, *, client=None) -> dict:
         """Apply a captured numeric-only snapshot; caller owns the reservation."""
         if any(getattr(r, 'routing_preset', None) is not None for r in preset.routes):
             raise ValueError('Image references cannot run as numeric routes.')
@@ -173,7 +173,7 @@ class VideohubApp(AppBase):
         # Retain the legacy configuration check for empty presets.
         vh = None
         if primary or monitoring or not preset.routes:
-            vh = get_videohub_client_from_config(cfg)
+            vh = client if client is not None else get_videohub_client_from_config(cfg)
             if vh is None:
                 raise ValueError("VideoHub not configured (set videohub_ip)")
 

@@ -30,6 +30,16 @@ A skip belongs to that event's **start date**, not to the date on which a Before
 - Expand **All events and series (including past or paused)** to edit old/off-month events, pause/enable the entire series/event, or delete it. Pausing is separate from skipping a date. Delete requires confirmation and removes the event plus its date exceptions.
 - Month counts include paused/skipped entries. The selected date agenda provides the exact names, status and actions. Use **Refresh** to pick up another operator's saves; this page does not autosave drafts or continuously poll.
 
+## VideoHub preset cues with images
+
+Use the existing **VideoHub preset** trigger and select the saved preset. Numeric routes, nested Routing Preset images and **Ignore — keep current routing** entries execute together; no new control, service token or human login is needed for the built-in scheduler. Nested references use only their saved permanent image, on the output selected in the VideoHub preset. They do **not** execute the referenced Routing Preset's extra actions or change its saved destination.
+
+At execution TDeck validates the saved typed event/trigger selection, captures the preset/configuration, image-only selections and device clients, and preflights all resources. Under the existing write reservation it projects numeric routing and checks that every image can use an exclusive player before issuing writes. Busy reservations, invalid/missing/disabled images and unavailable exclusive players stop safely; the nested-image path never silently overrides a shared player. Standalone Routing Preset cues retain their separate saved-action behavior.
+
+An accepted/queued scheduler record is informational, **not completed display**. The later `videohub.preset.apply` Activity Log entry records success/failure with event, trigger, preset and media job identifiers and scheduler attribution. A pre-start rejection includes a bounded HTTP status/code (for example `403 / forbidden`, `404 / not_found`, `409 / busy` or `400 / invalid_preset_or_image`), not raw server response text. A worker preflight failure reports `preflight_failed`; a failure after attempts reports `partial_failure`: earlier outputs may have changed. Check actual outputs before any deliberate retry; TDeck does not undo or replay an uncertain/partially completed cue.
+
+Saved configuration/catalog changes after acceptance do not retarget the admitted batch or replace its captured selections. Normal image-resource mutation and reservation guards still apply. Generic API triggers, client-supplied scheduler fields and nested extra actions cannot acquire this private capability. External/CLI scheduling retains normal service-token authority; it cannot acquire the built-in typed capability. Browser and Companion permissions, CSRF, token restrictions, current-resource rechecks and job ownership are unchanged.
+
 ## Errors and recovery
 
 - Invalid end dates and malformed saves are rejected without replacing the persisted schedule. Editor errors appear beside Save, and entered values remain available for correction.
@@ -53,6 +63,10 @@ Use an installed project virtualenv with Flask, not an unrelated system Python. 
 
 ```sh
 python tests/run_calendar_isolated.py test_calendar_dates test_calendar_api test_scheduler_reliability test_scheduler_presets test_scheduled_atem_audio test_frontend_compatibility test_api_security test_config_navigation test_user_impersonation
+# Typed image scheduler regression: real coordinator, fake VideoHub/media.
+python tests/run_calendar_isolated.py test_scheduler_videohub_images test_scheduler_presets
+# Existing loopback-only Companion/browser/security regressions (no live devices).
+python tests/run_help_isolated.py test_videohub_ignore test_videohub_companion_images test_media_routing test_routing_presets test_routing_preset_automation
 ```
 
 The runner cold-imports with a redirected file-relative auth database, private cwd/data, stopped import workers, blocked hardware sockets/HTTP, and checkout-auth metadata checks. For disk persistence assertions, explicitly clear the storage cache before loading: a warm cache is not proof of a JSON round-trip.
