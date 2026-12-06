@@ -36,6 +36,7 @@ from werkzeug.utils import secure_filename
 from werkzeug.exceptions import RequestEntityTooLarge
 import json
 from contextlib import closing
+from contextvars import ContextVar
 import re
 from datetime import datetime, timedelta
 from tempfile import NamedTemporaryFile
@@ -625,10 +626,26 @@ _COMPANION_SURFACE_CELL_PX = 110
 _COMPANION_SURFACE_GUTTER_PX = 10
 
 
+# Set only while preparing an optional deadline-aware Activity Log actor. Lazy
+# Flask-Login resolution also reads groups; every _db() in that call tree shares
+# the budget without changing ordinary login/session/database callers.
+_activity_actor_deadline: ContextVar[float | None] = ContextVar('activity_actor_deadline', default=None)
+
+
 def _db() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(_AUTH_DB_PATH))
-    conn.row_factory = sqlite3.Row
-    return conn
+    deadline = _activity_actor_deadline.get()
+    conn = (sqlite3.connect(str(_AUTH_DB_PATH)) if deadline is None
+            else sqlite3.connect(str(_AUTH_DB_PATH), timeout=0))
+    try:
+        conn.row_factory = sqlite3.Row
+        if deadline is not None:
+            conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 100)
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Activity actor deadline')
+        return conn
+    except BaseException:
+        conn.close()
+        raise
 
 
 def _init_auth_db() -> None:
@@ -2205,8 +2222,9 @@ def log_event(
     request_path: str | None = None,
     ts: str | None = None,
     impersonation: dict[str, Any] | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any] | None:
-    """Persist a structured activity event and publish it to the live buffer."""
+    """Persist/publish an event; an optional monotonic deadline bounds storage waits."""
 
     action_s = str(action or '').strip()
     if not action_s:
@@ -2217,7 +2235,13 @@ def log_event(
     source_s = str(source or _activity_source_default() or 'system').strip().lower()
     ts_s = str(ts or _activity_now())
 
-    current_uid, current_uname, current_display = _activity_current_actor()
+    # Context-local propagation includes lazy current_user -> _load_user ->
+    # _user_record and group reads. Always restore it, including actor failures.
+    actor_deadline_token = _activity_actor_deadline.set(deadline)
+    try:
+        current_uid, current_uname, current_display = _activity_current_actor()
+    finally:
+        _activity_actor_deadline.reset(actor_deadline_token)
     actor_uid = actor_user_id if actor_user_id is not None else current_uid
     actor_name = str(actor_username if actor_username is not None else current_uname).strip()
     actor_label = str(actor_display if actor_display is not None else current_display).strip()
@@ -2249,8 +2273,14 @@ def log_event(
 
     row_id = None
     try:
-        conn = _db()
+        # Surface dispatch must not turn a bounded failure into a default SQLite
+        # busy wait while auditing it. Other callers keep the existing semantics.
+        conn = _db() if deadline is None else sqlite3.connect(str(_AUTH_DB_PATH), timeout=0)
         try:
+            if deadline is not None:
+                conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 100)
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('Activity storage deadline')
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS activity_log (
@@ -2319,8 +2349,11 @@ def log_event(
         'ip': ip_s,
         'request_path': path_s,
     }
-    with _activity_live_lock:
-        _activity_live_events.append(event)
+    if _activity_live_lock.acquire(timeout=-1 if deadline is None else max(0., deadline - time.monotonic())):
+        try:
+            _activity_live_events.append(event)
+        finally:
+            _activity_live_lock.release()
     return event
 
 
@@ -3221,7 +3254,9 @@ def _validate_csrf() -> bool:
         # without parsing an untrusted multipart body first; retain form-token
         # support for callers that do not send the header.
         header = request.headers.get('X-CSRF-Token')
-        if _is_media_upload_path(request.path) and header is not None:
+        if (_api_normalized_path(request.path) == '/api/digico/setup/show-layout'
+                or (_is_media_upload_path(request.path) and header is not None)):
+            # Raw show uploads NEVER admit form tokens, including absent headers.
             sent = header
         else:
             sent = request.form.get('_csrf') or header
@@ -3468,6 +3503,10 @@ def _api_policy(path: str, method: str) -> dict[str, Any] | None:
         return {'scope': 'pixie', 'pages': ('page:config',)}
     if p.startswith('/api/pixie/'):
         return {'scope': 'pixie', 'pages': ('page:pixie_controls',)}
+    if re.fullmatch(r'/api/dlive/surface/cues/[^/]+/recall', p):
+        return {'scope': 'dlive_scene_recall', 'pages': (), 'automation_only': True}
+    if re.fullmatch(r'/api/dlive/strips/[^/]+/\d+/(?:state|level|mute)', p):
+        return {'scope': 'dlive_control', 'pages': (), 'automation_only': True}
     if p.startswith('/api/digico/setup') or p in ('/api/digico/restart', '/api/digico/discover'):
         return {'scope': 'digico', 'pages': ('page:config',), 'service_tokens': False}
     if p.startswith('/api/digico/'):
@@ -3506,7 +3545,9 @@ def _api_policy(path: str, method: str) -> dict[str, Any] | None:
 def _api_scheduler_path_denied(path: str) -> bool:
     """Keep scheduled actions out of credential and setup administration."""
     p = _api_normalized_path(path)
-    if p.startswith(('/api/admin/', '/api/config', '/api/companion-surfaces-config', '/api/activity-log', '/api/automation/')):
+    if p.startswith(('/api/events/', '/api/ui/events')):
+        return True
+    if p.startswith(('/api/admin/', '/api/config', '/api/companion-surfaces-config', '/api/activity-log', '/api/automation/', '/api/dlive/')):
         return True
     if p == '/api/client-errors':
         return True
@@ -3670,6 +3711,8 @@ def _api_same_origin_request() -> bool:
 
 def _api_request_within_size_limit(path: str) -> tuple[bool, int]:
     cfg = _auth_cfg()
+    if path == '/api/digico/setup/show-layout':
+        return (request.content_length is None or request.content_length <= 16*1024*1024), 16*1024*1024
     upload = path.startswith('/api/config/import/') or path.endswith('/background') or _is_media_upload_path(path)
     key = 'api_upload_max_request_bytes' if upload else 'api_max_request_bytes'
     default_limit = 64 * 1024 * 1024 if upload else 2 * 1024 * 1024
@@ -4945,7 +4988,7 @@ def _apply_config_transport_import(zip_path: Path, selected_ids: list[str]) -> t
 
 
 def _apply_config_transport_import_locked(zip_path: Path, selected_ids: list[str]) -> tuple[list[dict[str, Any]], Path | None]:
-    global _pixie_configuration_revision
+    global _pixie_configuration_revision, _dlive_layout_revision
     manifest = _inspect_config_transport_zip(zip_path)
     item_map = {str(item.get('id')): item for item in manifest.get('items') or [] if isinstance(item, dict)}
     expanded_ids = _expand_config_transport_selection(selected_ids, item_map)
@@ -5022,12 +5065,18 @@ def _apply_config_transport_import_locked(zip_path: Path, selected_ids: list[str
                     from personal_mixes import validate_config, close_client
                     restored['personal_mix_provider'] = utils.get_config().get('personal_mix_provider', 'digico')
                     restored['dlive_enabled'] = False
+                    restored['dlive_show_layout'] = None  # ZIP restore never grants layout authority
+                    # Imported targets must never opt in to whole-show recall.
+                    restored['dlive_surface_ip'] = ''
+                    import dlive_surface
+                    dlive_surface.CONFIG_REVISION += 1
                     restored = validate_config(restored)
                     close_client()
                     restored.pop('propresenter_props_use_macros', None)
                     for key in utils.RETIRED_TIMER_CONFIG_KEYS:
                         restored.pop(key, None)
                     _pixie_configuration_revision += 1
+                    _dlive_layout_revision += 1
                     target.write_text(json.dumps(restored, ensure_ascii=False), encoding='utf-8')
                 else:
                     with zf.open(member) as src, target.open('wb') as dst:
@@ -5399,9 +5448,42 @@ for p in (TRIGGER_TEMPLATES, BUTTON_TEMPLATES):
         p.write_text('[]', encoding='utf-8')
 
 
+_SCHEDULED_VIDEOHUB_APPLY = object()
+
+
+def _scheduled_videohub_selection(payload, job):
+    """Validate the private typed job, not HTTP/client-provided scheduler fields.
+
+    The scheduler's saved-event admission precedes this boundary. Require the
+    actual admitted event/trigger relationship again before minting authority.
+    """
+    from package.apps.calendar.models import Event, TimeOfTrigger, TriggerJob
+    selection = payload.get('preset_action')
+    if (set(payload) != {'actionType', 'preset_action'}
+            or not isinstance(job, TriggerJob) or not isinstance(job.event, Event)
+            or not isinstance(job.trigger, TimeOfTrigger)
+            or type(job.trigger_index) is not int or job.trigger_index < 0
+            or job.trigger_index >= len(job.event.times)
+            or job.event.times[job.trigger_index] is not job.trigger
+            or not job.event.active or not job.trigger.enabled
+            or job.trigger.actionType != 'videohub_preset'
+            or not isinstance(selection, dict) or set(selection) != {'preset'}
+            or type(selection.get('preset')) is not int or selection['preset'] < 1
+            or selection != job.trigger.preset_action
+            or type((job.trigger.preset_action or {}).get('preset')) is not int):
+        return None
+    return selection['preset']
+
+
 def _execute_scheduler_internal_action(action: dict, job=None) -> bool:
     """Dispatch a Calendar action inside this process without API credentials."""
     payload = action if isinstance(action, dict) else {}
+    typed_preset = None
+    if payload.get('actionType') == 'videohub_preset':
+        typed_preset = _scheduled_videohub_selection(payload, job)
+        if typed_preset is None:
+            return False
+        payload = {'method': 'POST', 'path': f'/api/videohub/presets/{typed_preset}/apply'}
     if payload.get('actionType') == 'routing_preset':
         trigger = getattr(job, 'trigger', None)
         if (getattr(trigger, 'actionType', None) != 'routing_preset'
@@ -5429,10 +5511,28 @@ def _execute_scheduler_internal_action(action: dict, job=None) -> bool:
     try:
         with app.test_request_context(path, **request_args):
             g._tdeck_scheduler_principal = marker
+            if typed_preset is not None:
+                g._scheduled_videohub_apply = _SCHEDULED_VIDEOHUB_APPLY
+                g._scheduled_videohub_preset_id = typed_preset
+                g._scheduled_videohub_context = {
+                    'event_id': job.event.id, 'trigger_index': job.trigger_index,
+                    'trigger_uid': job.trigger.uid, 'due': job.due.isoformat()}
             response = app.full_dispatch_request()
             result = response.get_json(silent=True)
-            return (200 <= int(response.status_code) < 300
-                    and not (isinstance(result, dict) and result.get('ok') is False))
+            ok = (200 <= int(response.status_code) < 300
+                  and not (isinstance(result, dict) and result.get('ok') is False))
+            if typed_preset is not None and not ok:
+                # Do not copy arbitrary server responses/bodies into the log.
+                code = {400: 'invalid_preset_or_image', 401: 'unauthorized',
+                        403: 'forbidden', 404: 'not_found', 409: 'busy',
+                        413: 'too_large', 429: 'rate_limited'}.get(response.status_code, 'dispatch_failed')
+                log_event('scheduler.videohub.rejected', 'Scheduled VideoHub preset could not start',
+                          source='scheduler', status='failure', actor_user_id=None,
+                          actor_username='Scheduler', actor_display='Scheduler',
+                          target_type='videohub_preset', target_id=typed_preset,
+                          details={**g._scheduled_videohub_context, 'preset_id': typed_preset,
+                                   'http_status': response.status_code, 'code': code})
+            return ok
     except Exception:
         logging.getLogger('calendar').exception(
             'In-process scheduler action dispatch failed for %s %s', method, path
@@ -7581,7 +7681,10 @@ def api_upcoming_triggers():
 @app.route('/calendar')
 @require_page('page:calendar', 'Schedule')
 def calendar_page():
-    return render_template('calendar.html')
+    from datetime import datetime
+    local = datetime.now().astimezone()
+    return render_template('calendar.html', calendar_today=local.date().isoformat(),
+                           calendar_timezone=str(local.tzinfo))
 
 
 @app.route('/surface-controls')
@@ -7922,6 +8025,7 @@ _media_operation_lock = threading.RLock()
 # Local Pixie saves/imports supersede in-flight cloud results, including ABA
 # saves that leave identical values. Access only under _media_operation_lock.
 _pixie_configuration_revision = 0
+_dlive_layout_revision = 0  # Protected by _media_operation_lock; includes equal/ABA intent.
 _media_upload_slot = threading.BoundedSemaphore(1)
 _media_upload_rate_lock = threading.Lock()
 _media_upload_rate_events: dict[str, deque[float]] = {}
@@ -8010,7 +8114,40 @@ def _active_media_job():
         job = _media_routing_instance.active_job()
         if job:
             return job
+    # Batch managers are separate from ordinary display history, but their
+    # reservations must remain visible to media/configuration busy checks.
+    for _, _, manager in tuple(_videohub_image_jobs.values()):
+        job = manager.active_job()
+        if job:
+            return job
     return peek_atem_media_job() or {}
+
+
+class _MixerPanConfirmation:
+    """Private typed continuation; never constructed from request data.
+
+    begin_pan has completed the actual single F0 dispatch while authorization and
+    the provider/config snapshot were locked. Only this captured client's bounded
+    readback wait escapes that lock; provider close cancels its session ticket.
+    """
+    def __init__(self, client, ticket, aux, channel):
+        self.client, self.ticket = client, ticket
+        self.aux, self.channel = aux, channel
+
+    def finish(self):
+        try:
+            value = self.client.finish_pan(self.ticket)
+        except Exception as exc:
+            log_event('personal_mix.control.failed',
+                      f'Failed AUX {self.aux} channel {self.channel} pan',
+                      status='failure', target_type='digico_aux', target_id=str(self.aux),
+                      details={'aux': self.aux, 'channel': self.channel, 'field': 'pan'})
+            return jsonify(ok=False, error=str(exc)), 503
+        log_event('digico.mix.pan', f'Observed AUX {self.aux} channel {self.channel} pan',
+                  source='web', status='success', target_type='digico_aux', target_id=str(self.aux),
+                  details={'aux': self.aux, 'channel': self.channel, 'field': 'pan',
+                           'value': value, 'confirmation': 'observed'})
+        return jsonify(ok=True, value=value, confirmed=True)
 
 
 def _serialize_configuration(fn):
@@ -8020,11 +8157,16 @@ def _serialize_configuration(fn):
     configuration, unrelated integration setup retains its existing busy policy.
     Mixer operations hold it from authorization through cached reads/commands so
     a provider switch cannot replace the client or reinterpret its AUX scope.
+    Pan's typed continuation releases it only AFTER actual single F0 dispatch;
+    observed feedback waiting must not block cached reads or provider shutdown.
     """
     @wraps(fn)
     def wrapped(*args, **kwargs):
         with _media_operation_lock:
-            return fn(*args, **kwargs)
+            result = fn(*args, **kwargs)
+        if isinstance(result, _MixerPanConfirmation):
+            return result.finish()
+        return result
     return wrapped
 
 
@@ -8183,15 +8325,15 @@ def _media_api_failure(action: str, error: Exception, status_code: int = 400):
     return jsonify({'ok': False, 'error': message}), status_code
 
 
-def _get_media_routing_manager(*, refresh=False):
+def _get_media_routing_manager(*, refresh=False, snapshot=None):
     from media_routing import MediaRoutingManager
     from atem_media import get_atem_media_manager
     global _media_routing_instance
     with _media_routing_lock:
-        cfg = copy.deepcopy(utils.get_config())
+        cfg = copy.deepcopy(snapshot if snapshot is not None else utils.get_config())
         config_key = json.dumps({key: value for key, value in cfg.items()
                                 if key.startswith(('atem_', 'videohub_'))}, sort_keys=True)
-        if (_media_routing_instance is None or
+        if (snapshot is not None or _media_routing_instance is None or
                 (refresh and getattr(_media_routing_instance, '_config_key', '') != config_key
                  and not _media_routing_instance.active_job())):
             def client():
@@ -8202,6 +8344,19 @@ def _get_media_routing_manager(*, refresh=False):
                     raise ValueError('Media display has not been set up. Ask your team administrator.')
                 return vh
 
+            if snapshot is not None:
+                from atem_media import BusyError
+                if _media_routing_instance is not None and _media_routing_instance.active_job():
+                    raise BusyError('Another image display is running.')
+                # Resolve endpoint-bound objects before queuing, never from a
+                # mutable global factory or library root in the worker.
+                captured_client = client()
+                captured_media = get_atem_media_manager(cfg, _get_media_library())
+                client = lambda: captured_client
+                media = lambda: captured_media
+            else:
+                media = lambda: get_atem_media_manager(cfg, _get_media_library())
+
             def route(output, input_):
                 vh = client()
                 vh.route_video_output(output=output - 1, input_=input_ - 1)
@@ -8209,11 +8364,17 @@ def _get_media_routing_manager(*, refresh=False):
                     raise RuntimeError('VideoHub did not confirm the selected output')
                 _invalidate_videohub_state_snapshot(output_idx=output - 1, input_idx=input_ - 1)
 
-            _media_routing_instance = MediaRoutingManager(
+            manager = MediaRoutingManager(
                 get_config=lambda: copy.deepcopy(cfg),
-                get_media_manager=lambda: get_atem_media_manager(cfg, _get_media_library()),
+                get_media_manager=media,
                 read_videohub=lambda: client().get_routing_state_strict(), route_videohub=route)
-            _media_routing_instance._config_key = config_key
+            manager._config_key = config_key
+            if snapshot is not None:
+                # Batch jobs retain their own captured clients and owner-scoped
+                # history; do not evict the ordinary display job history.
+                manager._captured_videohub_client = captured_client
+                return manager
+            _media_routing_instance = manager
         return _media_routing_instance
 
 
@@ -10167,20 +10328,21 @@ def _replace_button_url_everywhere(old_url: str, new_url: str) -> dict:
         except Exception:
             cfg = {}
         events_file = cfg.get('EVENTS_FILE', storage.DEFAULT_EVENTS_FILE)
-        events = storage.load_events(events_file)
-        replaced = 0
-        for e in events or []:
-            for trig in getattr(e, 'times', []) or []:
-                try:
-                    cur = getattr(trig, 'buttonURL', '')
-                    if cur == old_url or (old_pattern and cur == old_pattern):
-                        trig.buttonURL = new_url
-                        replaced += 1
-                except Exception:
-                    pass
-        if replaced:
-            storage.save_events(events, events_file)
-        out['events_updated'] = replaced
+        with storage.event_lock:
+            events = storage.load_events(events_file)
+            replaced = 0
+            for e in events or []:
+                for trig in getattr(e, 'times', []) or []:
+                    try:
+                        cur = getattr(trig, 'buttonURL', '')
+                        if cur == old_url or (old_pattern and cur == old_pattern):
+                            trig.buttonURL = new_url
+                            replaced += 1
+                    except Exception:
+                        pass
+            if replaced:
+                storage.save_events(events, events_file)
+            out['events_updated'] = replaced
     except Exception:
         pass
 
@@ -10579,6 +10741,12 @@ def api_ui_events():
         cfg = utils.get_config()
         events_file = cfg.get('EVENTS_FILE', storage.DEFAULT_EVENTS_FILE)
         events = storage.load_events(events_file)
+        if 'month' in request.args:
+            from package.apps.calendar.planning import month_preview
+            try:
+                return jsonify(month_preview(events, request.args['month']))
+            except (ValueError, TypeError):
+                return jsonify(ok=False, error='Use a month in YYYY-MM format'), 400
         out = []
         for e in events:
             out.append({
@@ -10588,6 +10756,9 @@ def api_ui_events():
                 'time': e.time.strftime('%H:%M:%S'),
                 'repeating': e.repeating,
                 'active': getattr(e, 'active', True),
+                'day': e.day.name,
+                'end_date': e.end_date.isoformat() if e.end_date else None,
+                'skipped_dates': [value.isoformat() for value in e.skipped_dates],
                 'times': [
                     {
                         'minutes': t.minutes,
@@ -10600,6 +10771,7 @@ def api_ui_events():
                         'api': getattr(t, 'api', None) if str(getattr(t, 'actionType', 'companion') or 'companion').lower() == 'api' else None,
                         'timer': getattr(t, 'timer', None) if str(getattr(t, 'actionType', 'companion') or 'companion').lower() == 'timer' else None,
                         'preset_action': getattr(t, 'preset_action', None),
+                        'atem_audio': getattr(t, 'atem_audio', None),
                     }
                     for t in e.times
                 ],
@@ -10610,7 +10782,7 @@ def api_ui_events():
         resp.headers['Pragma'] = 'no-cache'
         return resp
     except Exception:
-        return jsonify([])
+        return jsonify(ok=False, error='Schedule unavailable; check the events file'), 503
 
 
 from personal_mixes import CONFIG_KEYS as _PERSONAL_MIX_CONFIG_KEYS, is_protected_key as _personal_mix_protected_key
@@ -10764,9 +10936,100 @@ def _digico_clean_external_devices(value) -> list[dict]:
     return out
 
 
+def _dlive_layout_access_error():
+    # current_user caches group membership for the request. Uploads may outlive
+    # permission/session changes, so consult fresh DB authority at BOTH gates.
+    try:
+        uid = int(current_user.get_id())
+        row = _user_record(uid)
+        valid = (not _api_request_is_automation_principal() and _auth_enabled()
+                 and getattr(current_user, 'is_authenticated', False) and row
+                 and int(row['is_active'] or 0) and not int(row['is_locked'] or 0)
+                 and not int(row['force_password_change'] or 0)
+                 and _user_allows_page(uid, 'page:config') and _touch_current_user_session())
+        if session.get('_view_as'):
+            valid = (valid and _view_as_admin_record() is not None
+                     and int(row['session_version'] or 0) == int(session['_view_as']['target_version']))
+        if valid:
+            return None
+    except Exception:
+        pass
+    return jsonify(ok=False, error='Authorized Config browser session required'), 403
+
+
+def _dlive_layout_identity(cfg):
+    from personal_mixes import DEFAULTS
+    # An unrelated inactive-desk save may materialize an absent default (e.g.
+    # layout=None). That is not a relevant change or accepted dLive intent.
+    return copy.deepcopy({key: cfg.get(key, default) for key, default in DEFAULTS.items()
+                          if key == 'personal_mix_provider' or key.startswith('dlive_')})
+
+
+def _commit_dlive_layout(parsed, admission=None):
+    """Caller holds the shared lock; parsed contains metadata, NEVER archives."""
+    global _dlive_layout_revision
+    from dlive_show import binding, derive_mappings
+    from personal_mixes import validate_config
+    denied = _dlive_layout_access_error()
+    if denied is not None:
+        return denied
+    cfg = copy.deepcopy(utils.get_config())
+    if admission is not None and admission != (_dlive_layout_revision, _dlive_layout_identity(cfg)):
+        return jsonify(ok=False, error='Show upload superseded; reimport the show layout'), 409
+    cfg['dlive_show_layout'] = dict(parsed, binding=binding(cfg)) if parsed is not None else None
+    derive_mappings(cfg)
+    validate_config(cfg)  # Do not rewrite unrelated presentation/provider fields.
+    _dlive_layout_revision += 1
+    utils.save_config(cfg)
+    utils.reload_config(force=True)
+    if _close_digico_client is not None:
+        _close_digico_client()
+    # No client creation, discovery or actuator I/O on import/revoke.
+    log_event('dlive.layout.revoke' if parsed is None else 'dlive.layout.import',
+              'Revoked show layout proof' if parsed is None else 'Imported offline show layout; live checks still required',
+              source='web', status='success', target_type='integration', target_id='dlive')
+    return jsonify(ok=True, layout=cfg.get('dlive_show_layout'))
+
+
+@app.route('/api/digico/setup/show-layout', methods=['POST', 'DELETE'])
+def api_dlive_show_layout():
+    # Raw body acquisition and archive decompression must never hold the shared
+    # provider lock. Only admission and the fresh merge/persist are serialized.
+    try:
+        from dlive_show import parse_show
+        with _media_operation_lock:
+            denied = _dlive_layout_access_error()
+            if denied is not None:
+                return denied
+            if request.method == 'DELETE':
+                return _commit_dlive_layout(None)  # Revoke remains one atomic transaction.
+            if request.mimetype not in ('application/gzip', 'application/x-gzip', 'application/octet-stream'):
+                return jsonify(ok=False, error='Send a raw gzip archive, not a form or multipart upload'), 415
+            admission = (_dlive_layout_revision, _dlive_layout_identity(utils.get_config()))
+
+        # Unknown-length / input_terminated streams may return partial reads.
+        # Bound actual bytes, not just Content-Length, and never parse form/files.
+        limit = 16 * 1024 * 1024
+        chunks, size = bytearray(), 0
+        while True:
+            chunk = request.stream.read(min(64 * 1024, limit + 1 - size))
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > limit:
+                return jsonify(ok=False, error='Show upload exceeds 16 MiB'), 413
+            chunks.extend(chunk)
+        parsed = parse_show(bytes(chunks))
+        with _media_operation_lock:
+            return _commit_dlive_layout(parsed, admission)
+    except ValueError as exc:
+        return jsonify(ok=False, error=str(exc)), 400
+
+
 @app.route('/api/digico/setup', methods=['GET', 'POST'])
 @_serialize_configuration
 def api_digico_setup():
+    global _dlive_layout_revision
     denied = _digico_api_guard(config_only=True)
     if denied is not None:
         return denied
@@ -10778,10 +11041,24 @@ def api_digico_setup():
             cfg = utils.get_config()
             old_cfg = copy.deepcopy(cfg)
             cfg = copy.deepcopy(cfg)
+            import dlive_surface
+            if set(data) == {'dlive_surface_ip'}:
+                cfg['dlive_surface_ip'] = dlive_surface.surface_ip(data['dlive_surface_ip'])
+                utils.save_config(cfg)
+                utils.reload_config(force=True)
+                dlive_surface.CONFIG_REVISION += 1
+                log_event('digico.config.update', 'Updated optional Surface cue endpoint; no cue sent',
+                          source='web', status='success', details={'changed_keys': ['dlive_surface_ip']})
+                return jsonify(ok=True, status={})
             from personal_mixes import validate_config
             if any(_personal_mix_protected_key(key) and key not in _DIGICO_CONFIG_KEYS for key in data):
                 raise ValueError('Unknown Personal Mixes setting; TLS authentication is unsupported')
+            if 'dlive_show_layout' in data and data['dlive_show_layout'] != old_cfg.get('dlive_show_layout'):
+                raise ValueError('Use the dedicated show import/revoke controls to change layout authority')
             cfg.update({key: data[key] for key in _PERSONAL_MIX_CONFIG_KEYS if key in data})
+            from dlive_show import binding
+            if binding(cfg) != binding(old_cfg):
+                cfg['dlive_show_layout'] = None
             cfg['digico_enabled'] = bool(data.get('digico_enabled', cfg.get('digico_enabled', False)))
             cfg['digico_ip'] = str(data.get('digico_ip', cfg.get('digico_ip', '')) or '').strip()[:253]
             cfg['digico_port'] = int(_digico_clean_number(data.get('digico_port', cfg.get('digico_port', 9000)), 9000, 1, 65535, integer=True))
@@ -10800,13 +11077,16 @@ def api_digico_setup():
             # Validation covers both desks; a save of one must not materialize
             # defaults or normalize the inactive desk's untouched configuration.
             for key in _PERSONAL_MIX_CONFIG_KEYS:
-                if key not in data:
+                if key not in data and key != 'dlive_show_layout' and not (key == 'dlive_auxes' and cfg.get('dlive_show_layout')):
                     if key in old_cfg:
                         cfg[key] = copy.deepcopy(old_cfg[key])
                     else:
                         cfg.pop(key, None)
+            if any(key == 'personal_mix_provider' or key.startswith('dlive_') for key in data):
+                _dlive_layout_revision += 1  # Accepted intent, including equal/ABA writes.
             utils.save_config(cfg)
             utils.reload_config(force=True)
+            dlive_surface.CONFIG_REVISION += 1
             if _close_digico_client is not None:
                 _close_digico_client()
             client = _get_digico_client_from_config()
@@ -10925,7 +11205,8 @@ def api_digico_aux_state(aux_number: int):
         except Exception:
             known_revision_number = None
         current_revision = int(status.get('revision', 0) or 0)
-        if known_revision_number is not None and known_revision_number == current_revision:
+        if (known_revision_number is not None and known_revision_number == current_revision
+                and not status.get('capabilities', {}).get('pan')):
             return jsonify({
                 'ok': True,
                 'unchanged': True,
@@ -10996,6 +11277,9 @@ def api_digico_channel_control(aux_number: int, channel_number: int, field: str)
         if field == 'level':
             value = client.set_level(aux_number, channel_number, float(data['value']))
         elif field == 'pan':
+            if callable(getattr(client, 'begin_pan', None)):
+                ticket = client.begin_pan(aux_number, channel_number, float(data['value']))
+                return _MixerPanConfirmation(client, ticket, aux_number, channel_number)
             value = client.set_pan(aux_number, channel_number, float(data['value']))
         else:
             raw = data['value']
@@ -11008,7 +11292,7 @@ def api_digico_channel_control(aux_number: int, channel_number: int, field: str)
             else:
                 return jsonify({'ok': False, 'error': 'On/off value must be boolean'}), 400
             value = client.set_send_on(aux_number, channel_number, enabled)
-        if bool(data.get('final', False)):
+        if bool(data.get('final', False)) or (field == 'pan' and client.status().get('provider') == 'dlive'):
             log_event(
                 f'digico.mix.{field}',
                 f"Submitted AUX {aux_number} channel {channel_number} {field}",
@@ -11017,9 +11301,14 @@ def api_digico_channel_control(aux_number: int, channel_number: int, field: str)
             )
         response = {'ok': True, 'value': value}
         if client.status().get('provider') == 'dlive':
-            response['confirmed'] = False
+            response['confirmed'] = field == 'pan'
         return jsonify(response)
     except (ValueError, TypeError) as exc:
+        if field == 'pan':
+            log_event('digico.mix.pan', f'Refused AUX {aux_number} channel {channel_number} pan',
+                      status='failure', target_type='digico_aux', target_id=str(aux_number),
+                      details={'aux': aux_number, 'channel': channel_number, 'field': 'pan',
+                               'reason': str(exc)[:200]})
         return jsonify({'ok': False, 'error': str(exc)}), 400
     except Exception as exc:
         log_event('personal_mix.control.failed', f'Failed AUX {aux_number} channel {channel_number} {field}',
@@ -13196,6 +13485,11 @@ _videohub_image_jobs = {}
 
 def _videohub_image_principal(*, allow_token=False):
     principal = getattr(g, 'api_principal', {})
+    if (allow_token and principal.get('type') == 'scheduler'
+            and getattr(g, '_scheduled_videohub_apply', None) is _SCHEDULED_VIDEOHUB_APPLY
+            and request.method == 'POST'
+            and request.path == f"/api/videohub/presets/{g._scheduled_videohub_preset_id}/apply"):
+        return {**principal, 'constraints': {'videohub_presets': [g._scheduled_videohub_preset_id]}}
     if allow_token and principal.get('type') == 'service_token':
         # Job reads require control scope too, never the generic read scope.
         if not token_allows(principal.get('scopes', []), 'videohub', read_only=False):
@@ -13295,30 +13589,51 @@ def _apply_videohub_images(app_inst, cfg, preset):
                       for r in preset.routes if r.routing_preset is not None]
         numeric = VideohubPreset(preset.id, preset.name,
                                 [r for r in preset.routes if r.routing_preset is None], preset.locked)
-        owner = _videohub_image_owner()
-        actor = ({'actor_user_id': None,
+        scheduled = principal is not None and principal.get('type') == 'scheduler'
+        context = (copy.deepcopy(g._scheduled_videohub_context) if scheduled else {})
+        owner = (('scheduler', context['event_id'], context['trigger_uid'], context['due'])
+                 if scheduled else _videohub_image_owner())
+        actor = ({'actor_user_id': None, 'actor_username': 'Scheduler',
+                  'actor_display': 'Scheduler', 'source': 'scheduler'} if scheduled else
+                 {'actor_user_id': None,
                   'actor_username': f"token:{principal['id']}:{principal['name']}",
                   'actor_display': f"Service token: {principal['name']}", 'source': 'companion'}
                  if principal is not None else {**capture_activity_actor(), 'source': 'web'})
-        manager = _get_media_routing_manager(refresh=True)
+        manager = _get_media_routing_manager(refresh=True, snapshot=cfg)
 
         def completed(job):
             _invalidate_videohub_state_snapshot()
             if job['status'] == 'succeeded':
                 _home_set_last_videohub_preset(preset_id=preset.id)
-            log_event('videohub.preset.apply', f"VideoHub preset #{preset.id}: {job['message']}",
+            details = {**_public_videohub_image_job(job), **context, 'preset_id': preset.id}
+            message = job['message']
+            if scheduled:
+                # Hardware/server exceptions are not trusted log text. Preserve
+                # correlated outcome and conservative partial state, not bodies.
+                details = {key: details[key] for key in
+                           ('id', 'status', 'imagesCompleted', 'event_id', 'trigger_index',
+                            'trigger_uid', 'due', 'preset_id')}
+                details.update(code=job.get('code', 'completed'), partial=job.get('partial', False))
+                message = ('Completed' if job['status'] == 'succeeded' else
+                           'Stopped; earlier outputs may have changed' if job.get('partial') else
+                           'Rejected before route or image writes')
+            log_event('videohub.preset.apply', f"VideoHub preset #{preset.id}: {message}",
                       status='success' if job['status'] == 'succeeded' else 'failure',
                       target_type='videohub_preset', target_id=preset.id,
-                      details=_public_videohub_image_job(job), **actor)
+                      details=details, **actor)
 
         job = manager.display_batch(selections,
-            before_routes=lambda: app_inst._apply_routes(cfg, numeric) if numeric.routes else None,
-            on_complete=completed)
+            before_routes=lambda: app_inst._apply_routes(
+                cfg, numeric, client=manager._captured_videohub_client) if numeric.routes else None,
+            on_complete=completed,
+            planned_routes=[(r.output, r.input) for r in numeric.routes
+                            if r.input is not None and not r.monitoring])
         _videohub_image_jobs[job['id']] = (owner, copy.deepcopy(preset), manager)
         while len(_videohub_image_jobs) > 32:
             _videohub_image_jobs.pop(next(iter(_videohub_image_jobs)))
     log_event('videohub.preset.queued', f'Queued VideoHub preset #{preset.id}', status='info',
-              target_type='videohub_preset', target_id=preset.id, **actor)
+              target_type='videohub_preset', target_id=preset.id,
+              details={**context, 'preset_id': preset.id, 'job_id': job['id']}, **actor)
     return jsonify(ok=True, job=_public_videohub_image_job(job)), 202
 
 
@@ -13420,6 +13735,11 @@ def api_videohub_presets_apply(preset_id: int):
             pass
         return jsonify({'ok': False, 'error': 'preset not found'}), 404
     except Exception as e:
+        if getattr(g, '_scheduled_videohub_apply', None) is _SCHEDULED_VIDEOHUB_APPLY:
+            # The typed dispatcher records bounded status/code and correlation.
+            # Never turn a backend exception into scheduler audit text.
+            return _api_json_error(400, 'invalid_preset_or_image',
+                                   'The scheduled preset or image could not be applied.')
         try:
             log_event(
                 'videohub.preset.apply',
@@ -16590,7 +16910,11 @@ def api_videohub_route():
     return jsonify({'ok': True, 'output': output_n, 'input': input_n, 'monitor': monitor, 'zero_based': zero_based})
 
 
+from package.apps.calendar.storage import event_transaction as _calendar_transaction
+
+
 @app.route('/api/events/<int:ident>', methods=['DELETE'])
+@_calendar_transaction
 def api_delete_event_ui(ident: int):
     """Allow the web UI to delete an event from the configured EVENTS_FILE.
 
@@ -16657,6 +16981,8 @@ def api_get_event_ui(ident: int):
             'time': e.time.strftime('%H:%M:%S'),
             'repeating': e.repeating,
             'active': getattr(e, 'active', True),
+            'end_date': e.end_date.isoformat() if e.end_date else None,
+            'skipped_dates': [value.isoformat() for value in e.skipped_dates],
             'day': getattr(e, 'day').name if getattr(e, 'day', None) is not None else 'Monday',
             'times': [
                 {
@@ -16670,6 +16996,7 @@ def api_get_event_ui(ident: int):
                     'api': getattr(t, 'api', None) if str(getattr(t, 'actionType', 'companion') or 'companion').lower() == 'api' else None,
                     'timer': getattr(t, 'timer', None) if str(getattr(t, 'actionType', 'companion') or 'companion').lower() == 'timer' else None,
                     'preset_action': getattr(t, 'preset_action', None),
+                    'atem_audio': getattr(t, 'atem_audio', None),
                 }
                 for t in e.times
             ],
@@ -16683,12 +17010,15 @@ def api_get_event_ui(ident: int):
 
 
 @app.route('/api/events/<int:ident>', methods=['PUT'])
+@_calendar_transaction
 def api_update_event_ui(ident: int):
     """Update an existing event (from the UI) and persist to EVENTS_FILE."""
     try:
-        body = request.get_json() or {}
-    except Exception:
-        return jsonify({'ok': False, 'error': 'invalid json'}), 400
+        from package.apps.calendar.planning import validate_event_body
+        body = request.get_json()
+        validate_event_body(body)
+    except Exception as error:
+        return jsonify({'ok': False, 'error': str(error)}), 400
 
     try:
         from package.apps.calendar import storage
@@ -16704,6 +17034,16 @@ def api_update_event_ui(ident: int):
         if not matching:
             return jsonify({'ok': False, 'error': 'Event not found'}), 404
         ev = matching[0]
+        from package.apps.calendar.planning import change_occurrence, date_options
+        if 'occurrence' in body:
+            if set(body) != {'occurrence'}:
+                return jsonify(ok=False, error='Change one occurrence separately from the series'), 400
+            change_occurrence(ev, body['occurrence'])
+            storage.save_events(events, events_file)
+            log_event('calendar.occurrence.update', f"Updated occurrence of '{ev.name}'",
+                      source='web', status='success', target_type='calendar_event', target_id=ident,
+                      details=body['occurrence'])
+            return jsonify(ok=True, id=ident)
 
         name = body.get('name', ev.name)
         day = body.get('day', ev.day.name if getattr(ev, 'day', None) is not None else 'Monday')
@@ -16715,6 +17055,10 @@ def api_update_event_ui(ident: int):
         from datetime import datetime
         date_obj = datetime.strptime(date_str, '%Y-%m-%d').date()
         time_obj = datetime.strptime(time_str, '%H:%M:%S').time() if len(time_str.split(':'))==3 else datetime.strptime(time_str, '%H:%M').time()
+
+        end_date = date_options(body, date_obj, ev.end_date)
+        if day not in WeekDay.__members__:
+            raise ValueError('Choose a valid weekday')
 
         # Support partial updates (e.g., toggling active) without requiring the
         # client to resend the full trigger list.
@@ -16783,6 +17127,7 @@ def api_update_event_ui(ident: int):
         ev.repeating = repeating
         ev.active = active
         ev.times = times
+        ev.end_date = end_date
 
         storage.save_events(events, events_file)
         try:
@@ -16810,17 +17155,22 @@ def api_update_event_ui(ident: int):
         except Exception:
             pass
         return jsonify({'ok': True, 'id': ident})
+    except (ValueError, TypeError, KeyError) as e:
+        return jsonify(ok=False, error=str(e)), 400
     except Exception as e:
         return jsonify({'ok': False, 'error': str(e)}), 500
 
 
 @app.route('/api/ui/events', methods=['POST'])
+@_calendar_transaction
 def api_create_event_ui():
     """Create an event from the UI and persist to the configured EVENTS_FILE."""
     try:
-        body = request.get_json() or {}
-    except Exception:
-        return jsonify({'ok': False, 'error': 'invalid json'}), 400
+        from package.apps.calendar.planning import validate_event_body
+        body = request.get_json()
+        validate_event_body(body, create=True)
+    except Exception as error:
+        return jsonify({'ok': False, 'error': str(error)}), 400
 
     try:
         # require storage and models
@@ -16852,6 +17202,10 @@ def api_create_event_ui():
         date_obj = datetime.strptime(date_str, '%Y-%m-%d').date()
         time_obj = datetime.strptime(time_str, '%H:%M:%S').time() if len(time_str.split(':'))==3 else datetime.strptime(time_str, '%H:%M').time()
 
+        from package.apps.calendar.planning import date_options
+        end_date = date_options(body, date_obj)
+        if day not in WeekDay.__members__:
+            raise ValueError('Choose a valid weekday')
         times = []
         import re as _re
         for t in body.get('times', []):
@@ -16905,7 +17259,7 @@ def api_create_event_ui():
                 )
             )
 
-        ev = Event(name, new_id, WeekDay[day] if day in WeekDay.__members__ else WeekDay.Monday, date_obj, time_obj, repeating, times, active)
+        ev = Event(name, new_id, WeekDay[day], date_obj, time_obj, repeating, times, active, end_date=end_date)
         events.append(ev)
         storage.save_events(events, events_file)
         try:
@@ -16930,6 +17284,8 @@ def api_create_event_ui():
         except Exception:
             pass
         return jsonify({'ok': True, 'id': new_id})
+    except (ValueError, TypeError, KeyError) as e:
+        return jsonify(ok=False, error=str(e)), 400
     except Exception as e:
         return jsonify({'ok': False, 'error': str(e)}), 500
 
@@ -16963,6 +17319,11 @@ def _get_props_service():
     return _props_routes.get_props_service(sys.modules[__name__])
 
 _props_routes.register(sys.modules[__name__])
+
+import dlive_routes as _dlive_routes
+_dlive_routes.register(sys.modules[__name__])
+import dlive_surface as _dlive_surface
+_dlive_surface.register(sys.modules[__name__])
 
 _register_api_v1_aliases()
 

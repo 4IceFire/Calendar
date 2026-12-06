@@ -177,7 +177,7 @@ class MediaRoutingManager:
                 raise KeyError(job_id)
             return copy.deepcopy(self._jobs[job_id])
 
-    def display_batch(self, selections, *, before_routes, on_complete=None):
+    def display_batch(self, selections, *, before_routes, on_complete=None, planned_routes=None):
         """Image-only VideoHub use: one reservation, no shared-player mutation.
 
         Caller authorizes every immutable selection before queueing. Ordinary
@@ -202,7 +202,8 @@ class MediaRoutingManager:
                     self._jobs.popitem(last=False)
             result = copy.deepcopy(job)
             threading.Thread(target=self._run_batch,
-                             args=(identity, selections, cfg, destinations, before_routes, on_complete),
+                             args=(identity, selections, cfg, destinations, before_routes, on_complete,
+                                   copy.deepcopy(planned_routes)),
                              name='tdeck-videohub-images', daemon=True).start()
             return result
         except Exception:
@@ -213,8 +214,24 @@ class MediaRoutingManager:
             VIDEO_ROUTING_LOCK.release()
             raise
 
-    def _run_batch(self, identity, selections, cfg, destinations, before_routes, callback):
+    def _run_batch(self, identity, selections, cfg, destinations, before_routes, callback, planned_routes=None):
+        attempted = False
         try:
+            if planned_routes is not None:
+                # The reservation already excludes other TDeck writes. Validate
+                # all image allocations against the projected numeric result
+                # before issuing even the first numeric command.
+                projected = _strict_state(self._read_videohub())
+                for output, source in planned_routes:
+                    if not 1 <= output <= projected['output_count'] or not 1 <= source <= projected['input_count']:
+                        raise ValueError('A preset route is outside the device port counts.')
+                    projected['routing'][output - 1] = source
+                for selection in selections:
+                    destination = self._choose(destinations, projected, selection['output'],
+                        set(selection.get('allowed_inputs') or []), False,
+                        lambda player: self._player_usage.last_used(cfg, player))
+                    projected['routing'][selection['output'] - 1] = destination['videohub_input']
+            attempted = True
             before_routes()
             initial = _strict_state(self._read_videohub())
             verified = []
@@ -250,8 +267,12 @@ class MediaRoutingManager:
                     {'player': outcome['player']})
             self._finish(identity, 'succeeded', callback)
         except Exception as error:
-            self._finish(identity, 'failed', callback,
-                         error='Preset stopped; earlier outputs may have changed. ' + str(error))
+            with self._lock:
+                self._jobs[identity]['partial'] = attempted
+                self._jobs[identity]['code'] = 'partial_failure' if attempted else 'preflight_failed'
+            message = ('Preset stopped; earlier outputs may have changed. ' if attempted else
+                       'Preset rejected before route or image writes. ')
+            self._finish(identity, 'failed', callback, error=message + str(error))
 
     def active_job(self):
         with self._lock:

@@ -1,8 +1,10 @@
 """A&H dLive MIDI/TCP provider for the existing Personal Mixes contract.
 
 Wire reference: dLive MIDI Over TCP/IP Protocol V2.0 pp1-2 and reference
-chart (also V1.9). No AH-Net, audio, scene, preamp or whole-input controls.
+chart (also V1.9). No audio, scene or preamp controls. Personal sends and
+explicitly authorized console-strip controls share one MIDI transport.
 Only received reports are observations; socket writes never populate values.
+Optional experimental AH-Net AUX pan lives in dlive_pan.py; MIDI levels are unchanged.
 """
 from __future__ import annotations
 
@@ -85,8 +87,11 @@ class DLiveMixerClient:
         self.revision = 1
         self.observed = {}
         self.master = {}
+        self.strips = {}  # Only received strip reports; never command echoes.
         self.nrpn = {}
         self.names = {}
+        self.name_observations = {}
+        self.name_epoch = 0
         self.pending = deque()
         self.pending_set = set()
         self.last_request = {}
@@ -104,6 +109,14 @@ class DLiveMixerClient:
         self.retry = float(config.get('dlive_retry_interval', 1))
         self.spacing = float(config.get('dlive_request_interval', .025))
         self.stale_after = float(config.get('dlive_stale_after', 10))
+        self.pan_transport = None
+        if config.get('dlive_pan_enabled'):
+            from dlive_pan import PanTransport
+            self.pan_transport = PanTransport(self)
+        self.capabilities = dict(CAPABILITIES, pan=bool(self.pan_transport))
+        self.capability_notice = UNSUPPORTED if not self.pan_transport else (
+            'Experimental AH-Net stereo AUX pan: manual commissioning and observed identity required. '
+            'Per-send mute, input meters and ME-1 remain unavailable.')
 
     def start(self):
         with self.lock:
@@ -115,12 +128,18 @@ class DLiveMixerClient:
                 return
             self.thread = threading.Thread(target=self._run, name='dlive-midi', daemon=True)
             self.thread.start()
+            if self.pan_transport:
+                self.pan_transport.start()
 
     def close(self):
         self.stop.set()
+        if self.pan_transport:
+            self.pan_transport.close()
         with self.lock:
             sock = self.sock
             self.sock = None
+            self.name_observations.clear()
+            self.name_epoch += 1
             self.revision += 1
         if sock:
             try:
@@ -130,6 +149,73 @@ class DLiveMixerClient:
             sock.close()
         if self.thread and self.thread is not threading.current_thread():
             self.thread.join(3)
+
+    # Deliberately bounded console strips, not sends or arbitrary MIDI.
+    STRIP_TYPES = {'input': (0, 0, 128), 'mono_aux': (2, 0, 62),
+                   'stereo_aux': (2, 64, 31), 'main': (4, 48, 6),
+                   'dca': (4, 54, 24)}
+
+    def _strip_address(self, kind, number):
+        if not isinstance(kind, str) or kind not in self.STRIP_TYPES:
+            raise ValueError('Unsupported strip type')
+        offset, first, count = self.STRIP_TYPES[kind]
+        if type(number) is not int or not 1 <= number <= count:
+            raise ValueError(f'{kind} number must be an integer from 1 to {count}')
+        return self.base + offset, first + number - 1
+
+    def strip_state(self, kind, number):
+        dest, note = self._strip_address(kind, number)
+        key = ('strip', kind, number)
+        with self.lock:
+            self.last_request[key] = time.monotonic()
+            self.read_queries[key] = tuple(HEADER + bytes(body) + b'\xf7' for body in
+                                          ([dest, 5, 11, 23, note], [dest, 5, 9, note]))
+            if key not in self.demand_order:
+                self.demand_order.append(key)
+            result = dict(type=kind, number=number, connected=bool(self.sock),
+                          freshnessSeconds=self.stale_after)
+            for field in ('level', 'mute'):
+                value, stamp, tick = self.strips.get((dest, note, field), (None, None, None))
+                fresh = bool(self.sock and tick is not None and time.monotonic() - tick <= self.stale_after)
+                result[field] = value if fresh else None
+                result[field + 'ObservedAt'] = stamp if fresh else None
+                result[field + 'AgeSeconds'] = max(0, time.monotonic() - tick) if fresh else None
+            return result
+
+    def _write_strip(self, kind, number, field, value):
+        dest, note = self._strip_address(kind, number)
+        with self.lock, self.send_lock:
+            if not self.sock or self.stop.is_set():
+                raise ConnectionError('dLive disconnected; command was not queued')
+            if field == 'mute' and value == 'toggle':
+                _, _, tick = self.strips.get((dest, note, field), (None, None, None))
+                if tick is None or time.monotonic() - tick > self.stale_after:
+                    raise ValueError('Fresh observed mute required for toggle; read state first')
+                value = not self.strips[(dest, note, field)][0]
+            if field == 'level':
+                message = bytes([0xb0 | dest, 99, note, 0xb0 | dest, 98, 23, 0xb0 | dest, 6, value])
+                requested = decode_level(value)
+            else:
+                message = bytes([0x90 | dest, note, 127 if value else 63, 0x90 | dest, note, 0])
+                requested = value
+            # Invalidate BEFORE the uncertain send. No retry/replay, even on error.
+            self.strips.pop((dest, note, field), None)
+            for aux in self.auxes:
+                if self._destination(aux) == (dest, note):
+                    self.master.pop((aux['channel'], field), None)
+            self.sock.sendall(message)
+            self.strip_state(kind, number)
+            return requested
+
+    def set_strip_level(self, kind, number, db):
+        if type(db) not in (int, float) or not -150 <= db <= 10:
+            raise ValueError('Level must be a finite JSON number from -150 to +10 dB')
+        return self._write_strip(kind, number, 'level', encode_level(db))
+
+    def set_strip_mute(self, kind, number, value):
+        if type(value) is not bool and value != 'toggle':
+            raise ValueError('Mute must be boolean or toggle')
+        return self._write_strip(kind, number, 'mute', value)
 
     def _aux(self, number):
         return next((a for a in self.auxes if a['channel'] == number), None)
@@ -144,11 +230,18 @@ class DLiveMixerClient:
                 self.pending.append(message)
                 self.pending_set.add(message)
 
-    def request_aux_state(self, number):
+    def request_aux_state(self, number, *, _anchor_read=False):
         with self.lock:
             aux = self._aux(number)
             if not aux or not aux.get('enabled', True):
                 raise KeyError('AUX not found')
+            if not _anchor_read and self.pan_transport and self.config.get('dlive_show_layout') and aux.get('stereo'):
+                # One shared bounded lease, renewed ONLY by real target demand.
+                # Internal read-only candidate leases never recursively renew one
+                # another; no data or control grants are exposed to the requester.
+                for other in self.auxes:
+                    if other['channel'] != number and other.get('stereo') and other.get('enabled', True):
+                        self.request_aux_state(other['channel'], _anchor_read=True)
             now = time.monotonic()
             self.last_request[number] = now
             if number not in self.read_queries:
@@ -207,9 +300,14 @@ class DLiveMixerClient:
                     if self.stop.is_set():
                         return
                     self.sock = sock
+                    if self.pan_transport:
+                        self.pan_transport.midi_changed()
                     self.last_received = 0
                     self.observed.clear()
+                    self.name_observations.clear()
+                    self.name_epoch += 1
                     self.master.clear()
+                    self.strips.clear()
                     self.nrpn.clear()
                     self._expired.clear()
                     self.read_cursor.clear()
@@ -231,6 +329,11 @@ class DLiveMixerClient:
                         # The protocol has no invented ping/ACK. Get a mapped
                         # input name so a quiet healthy desk remains connected.
                         self._query([self.base, 1, self.channels[0]['channel'] - 1])
+                        if self.pan_transport and self.config.get('dlive_show_layout'):
+                            for aux in self.auxes:
+                                if aux.get('stereo') and aux.get('enabled', True):
+                                    dest, note = self._destination(aux)
+                                    self._query([dest, 1, note])
                         last_heartbeat = now
                     with self.lock:
                         if now - last_send >= self.spacing:
@@ -264,6 +367,10 @@ class DLiveMixerClient:
                 with self.lock:
                     if self.sock is sock:
                         self.sock = None
+                        self.name_observations.clear()
+                        self.name_epoch += 1
+                        if self.pan_transport:
+                            self.pan_transport.midi_changed()
                         self.revision += 1
                 if sock:
                     sock.close()
@@ -284,6 +391,11 @@ class DLiveMixerClient:
                     if value == 0:
                         return
                     note, field, value = control, 'mute', value >= 64
+                if any(key[0] == 'strip' and self._strip_address(key[1], key[2]) == (destination, note)
+                       for key in self.read_queries if isinstance(key, tuple)):
+                    self.strips[(destination, note, field)] = (value, time.time(), time.monotonic())
+                    self.last_received = time.time()
+                    self.revision += 1
                 aux = next((a for a in self.auxes if self._destination(a) == (destination, note)), None)
                 if aux:
                     self.master[(aux['channel'], field)] = (value, time.time())
@@ -303,11 +415,25 @@ class DLiveMixerClient:
                 else:
                     return
             elif len(body) >= 3 and body[1] == 2:
-                self.names[(body[0], body[2])] = body[3:].decode('ascii', errors='replace')[:80]
+                if not self.sock or self.stop.is_set():
+                    return  # Late replies must not mint disconnected name authority.
+                address = (body[0], body[2])
+                raw_name = body[3:].rstrip(b'\0')
+                name = raw_name.decode('ascii') if all(32 <= b <= 126 for b in raw_name) else None
+                previous = self.name_observations.get(address)
+                if previous is None or previous[0] != name or previous[2] is not self.sock:
+                    self.name_epoch += 1
+                    if self.pan_transport:
+                        self.pan_transport.names_changed()
+                self.name_observations[address] = (name, time.monotonic(), self.sock)
+                self.names[address] = name or ''
             else:
                 return
             self.last_received = time.time()
             self.revision += 1
+
+    def route_enabled_aux_input(self, channel):
+        return any(c['channel'] == channel and c.get('enabled', True) for c in self.channels)
 
     def route_enabled(self, aux, channel=None):
         item = self._aux(aux)
@@ -329,7 +455,7 @@ class DLiveMixerClient:
             return dict(auxes=sorted(auxes, key=lambda a: a['order']),
                         channels=sorted(channels, key=lambda c: c['order']),
                         revision=self.revision, snapshot='', provider='dlive',
-                        capabilities=CAPABILITIES, capabilityNotice=UNSUPPORTED)
+                        capabilities=self.capabilities, capabilityNotice=self.capability_notice)
 
     def aux_state(self, number) -> dict[str, Any]:
         self.request_aux_state(number)
@@ -339,8 +465,10 @@ class DLiveMixerClient:
             for channel in cfg['channels']:
                 value, stamp = self.observed.get((number, channel['channel']), (None, None))
                 fresh = bool(self.sock and stamp and time.time() - stamp <= self.stale_after)
-                values.append(dict(channel, level=value if fresh else None, sendOn=None, pan=None,
-                                   observedAt=stamp, stale=not fresh))
+                pan = (self.pan_transport.state(number, channel['channel']) if self.pan_transport else
+                       dict(pan=None, panAvailable=False, panStale=True, panReadiness='Experimental AUX pan is disabled'))
+                values.append(dict(channel, level=value if fresh else None, sendOn=None,
+                                   observedAt=stamp, stale=not fresh, **pan))
             master = {}
             for field in ('level', 'mute'):
                 value, stamp = self.master.get((number, field), (None, None))
@@ -348,7 +476,7 @@ class DLiveMixerClient:
                 master[field] = value if fresh else None
                 master[field + 'ObservedAt'] = stamp
             return dict(aux=next(a for a in cfg['auxes'] if a['channel'] == number), master=master,
-                        channels=values, revision=self.revision, snapshot='', capabilities=CAPABILITIES)
+                        channels=values, revision=self.revision, snapshot='', capabilities=self.capabilities)
 
     def _write_master(self, aux, message):
         if not self.route_enabled(aux):
@@ -356,6 +484,9 @@ class DLiveMixerClient:
         with self.lock, self.send_lock:
             if not self.sock or self.stop.is_set():
                 raise ConnectionError('dLive disconnected; command was not queued')
+            dest, note = self._destination(self._aux(aux))
+            field = 'level' if message[0] & 0xf0 == 0xb0 else 'mute'
+            self.strips.pop((dest, note, field), None)
             self.sock.sendall(message)
             self.last_request.pop(aux, None)
             self.request_aux_state(aux)
@@ -393,8 +524,18 @@ class DLiveMixerClient:
             self.request_aux_state(aux)
         return decode_level(value)
 
-    def set_pan(self, *args):
-        raise ValueError('dLive MIDI protocol does not document per-send pan')
+    def begin_pan(self, aux, channel, value):
+        if not self.pan_transport:
+            raise ValueError('Experimental dLive AUX pan is disabled')
+        return self.pan_transport.begin_pan(aux, channel, value)
+
+    def finish_pan(self, ticket):
+        return self.pan_transport.finish_pan(ticket)
+
+    def set_pan(self, aux, channel, value):
+        if not self.pan_transport:
+            raise ValueError('dLive MIDI protocol does not document per-send pan; experimental AUX pan is disabled')
+        return self.pan_transport.set_pan(aux, channel, value)
 
     def set_send_on(self, *args):
         raise ValueError('Per-send mute unavailable; whole-input mutes are forbidden')
@@ -434,7 +575,7 @@ class DLiveMixerClient:
                         enabled=bool(self.config.get('dlive_enabled')), running=bool(self.thread and self.thread.is_alive()),
                         connected=connected, ready=connected, revision=self.revision,
                         desk=f"{self.config.get('dlive_ip', '')}:{self.config.get('dlive_port', 51325)}",
-                        lastError=self.last_error, capabilities=CAPABILITIES, capabilityNotice=UNSUPPORTED,
+                        lastError=self.last_error, capabilities=self.capabilities, capabilityNotice=self.capability_notice,
                         pollingWarning=warning,
                         polling=dict(activeAuxes=len(active), fields=fields, batchLimit=self.read_batch_limit,
                                      interval=self.spacing, estimatedSweepSeconds=sweep,

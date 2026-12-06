@@ -9,6 +9,31 @@ This document lists the HTTP API endpoints implemented by the Flask Web UI serve
 - Auth: authenticated browser session or scoped Bearer service token when `auth_enabled` is true
 - Format: JSON (unless otherwise noted)
 
+## dLive Surface cue recall (Companion 0.9.0 dependency)
+
+`POST /api/dlive/surface/cues/<recall_id>/recall` (also `/api/v1/...`)
+accepts exactly JSON `{}` with canonical decimal Recall ID0–1999 and no query.
+Requires enabled authentication plus service-token `dlive_scene_recall`; normal
+wildcard semantics apply. Strip/personal-mix/read/admin scopes, browser cookies,
+legacy-anonymous/auth-disabled and internal/scheduler principals do not grant it.
+Constrain one target with `POST /api/dlive/surface/cues/128/recall` in normalized
+`allowed_paths`; the same restriction protects the versioned alias.
+
+Protected browser Personal Mixes setup owns optional `dlive_surface_ip`, a literal
+unicast IP, default blank/disabled. Generic saves preserve it; config import clears
+it and disables dLive. The sole target is Surface plain TCP51328 using the existing
+base MIDI channel. No client destination/raw bytes, TLS/alternate ports, MixRack
+fallback, scene enumeration or automatic replay. A Surface Cue Recall ID may differ
+from the Scene number; commission it in Scene Manager → Surface MIDI.
+
+Success: `{ok:true,targetMode:"surface",recallId:128,confirmed:false,status:"SentUnconfirmed"}`.
+This is one five-byte Bank Select/Program Change write, not physical confirmation
+or scene-chain completion. One nonqueued command at a time; busy/changed config
+rejects, failed/uncertain send is never retried. Current token authority and config
+revision are revalidated at the actual write. Normal strip controls/polling do not
+require this scope/Surface setting. See `docs/dlive-surface-cue-recall.md` for
+protocol provenance, commissioning and the loopback-only test contract.
+
 ## Props library and running order
 
 Every path below also has `/api/v1/props...` aliases returning
@@ -270,8 +295,9 @@ server-side capability policy.
   state API is authenticated; it is no longer a silently broken public shell.
 
 Available token scopes are `read`, `timers`, `videohub`, `tvs`, `atem`,
-`propresenter`, `props`, `ccb`, `pixie`, `digico`, `calendar`, `config`, and `admin`.
-`read` permits read-only calls across resource APIs; a resource scope permits
+`propresenter`, `props`, `ccb`, `pixie`, `digico`, `dlive_control`, `calendar`, `config`, and `admin`.
+`read` permits read-only calls across ordinary resource APIs (not token-only
+`dlive_control` strip reads or full Routing Preset automation); a resource scope permits
 that resource's reads and writes. Avoid `*` unless a tightly constrained
 internal automation genuinely spans every capability.
 
@@ -839,6 +865,95 @@ Unlike legacy Companion-facing APIs, every DiGiCo endpoint enforces login and pa
 - **POST** `/api/digico/restart` (Config page permission)
 - **POST** `/api/digico/discover` (Config page permission)
 - **GET** `/api/digico_status`
+
+### Experimental dLive stereo AUX send pan and show layout
+
+With the dLive provider and experimental pan explicitly enabled, the existing
+personal-send `pan` endpoint accepts a finite JSON number in 0..1 (not a clamp;
+booleans/out-of-range values reject). It emits one guarded AH-Net F0 and returns
+`{ok:true, value:<observed normalized pan>, confirmed:true}` only after matching
+new post-dispatch readback. Unconfirmed/disconnected writes return 503 and must
+not be replayed automatically. Read state includes independent `panAvailable`,
+`panStale`, `panReadiness`, `panPending`, `panLastError` and observation-age fields;
+with pan enabled the unchanged-revision shortcut is disabled. Existing AUX
+resource scope, browser CSRF/origin, `digico` token scope/path constraints and
+provider/dispatch locks apply. Mono AUX pan remains unsupported.
+
+The Config browser owns **POST** raw `.tar.gz` bytes (maximum 16 MiB) and
+**DELETE** `/api/digico/setup/show-layout`, also under `/api/v1/...`. These are
+non-actuating import/replace and revoke operations; they require authenticated
+Config browser authority, CSRF and trusted origin and deny service tokens,
+scheduler and auth-disabled access. Import validates bounded show/current headers
+and required name records, then derives slots only for existing stereo AUX rows.
+Response is `{ok:true, layout:<compact validated metadata or null>}`; no archive
+or scene bodies are stored/returned. Generic setup cannot replace this authority,
+general Config preserves it, and Config ZIP restore drops it and disables dLive.
+Binding changes require reimport. Revoke retains mappings and the direct-only path.
+
+An imported file alone never authorizes pan. A target without two independent
+non-off direct references may use the explicitly reverse-engineered ordinal
+model only with two OTHER directly proven strictly bracketing AUXes, fresh real
+socket-tagged target/anchor names and actual canonical target MIDI level matching
+both fresh mapped AH-Net legs. Enough direct evidence always requires the
+original unique 64-slot proof, even if that proof currently conflicts or is
+incomplete. See `docs/DLIVE_STEREO_AUX_PAN.md` for all lifecycle guards, archive
+limits, setup and commissioning limitations. No new Companion action is added.
+
+## dLive console strip controls (Companion 0.7.0)
+
+These are console faders/mutes, **not personal-monitor sends**. The existing
+Personal Mixes API and saved Companion actions are unchanged. Requires the matching
+TDeck dLive-strip implementation; older apps return 404/denied for these new actions.
+
+Only authenticated Bearer **service tokens** with `dlive_control` (or wildcard
+`*`) can call these endpoints. `admin` alone, `read` and `digico` do not grant
+strip reads or writes. Browser sessions (including Admin), scheduler, legacy
+anonymous access and authentication-disabled mode are denied. No browser permission
+is added. Existing request limits, per-principal write rate limits, token expiry,
+revocation, activity attribution and `allowed_paths` constraints apply.
+
+- `GET /api/v1/dlive/strips/<type>/<number>/state`
+- `POST /api/v1/dlive/strips/<type>/<number>/level` — exact JSON `{ "value": -12 }`
+- `POST /api/v1/dlive/strips/<type>/<number>/mute` — exact JSON
+  `{ "value": true }`, `{ "value": false }` or `{ "value": "toggle" }`
+- Unversioned `/api/dlive/...` aliases have the same contract. Token path constraints
+  use the normalized **unversioned** path; e.g. `GET /api/dlive/strips/input/1/state`
+  and `POST /api/dlive/strips/input/1/mute`. Restrict both target and operation with
+  exact paths; omit unwanted operations. Do not grant broad wildcards unintentionally.
+
+Supported types (numbers are **1-based logical desk ordinals**, not surface bank
+positions): `input` 1–128, `mono_aux` 1–62, `stereo_aux` 1–31, `main` 1–6,
+`dca` 1–24. These are protocol maxima, not topology discovery; confirm the desk's
+actual configured bus types/ordinals before use. Whole-input mute affects the
+whole input; AUX mute affects its master. No send-mute substitution, matrix/group/FX,
+scene, routing, preamp or EQ controls are added.
+
+Levels must be finite JSON numbers in -150..+10 dB. -150 is off; low values collapse
+to MIDI 0 (off). Existing dLive 7-bit law is `floor((dB+54)*127/64)` clamped 0..127;
+reported nonzero values decode as `LV*64/127-54`, zero as -150. Rounding means the
+observed value may differ from the requested decimal. The vendor reference chart
+and formula differ at some steps (notably +5); the established formula is retained,
+not a newly invented curve. See `docs/dlive-companion-controls.md`.
+
+State returns `{type, number, connected, freshnessSeconds, level, mute,
+levelObservedAt, muteObservedAt, levelAgeSeconds, muteAgeSeconds}`. Values are
+**received desk reports only**; unknown/stale/disconnected fields and their fresh
+timestamps/ages are null. Socket connectivity alone is not field freshness. Reads
+renew a bounded demand lease on the existing shared read worker; no per-request
+socket or write is created. First read may be unknown until asynchronous feedback.
+Toggle rejects (409) without fresh observed mute, rechecked under the transport
+write lock. Disconnected/uncertain writes return 503; no buffering or replay.
+Success returns `{ok:true, requested:<quantized dB or boolean>, confirmed:false}`:
+it means bytes sent, **not physical confirmation**. A subsequent observed report
+may confirm a value but does not prove audio output or causal command receipt.
+
+Configure and explicitly enable the existing dLive provider in protected Personal
+Mixes setup. It continues to require explicit input/AUX mappings. Plain MixRack
+TCP 51325 is the default (Surface 51328 is documented by V2.0). The existing client
+does **not** implement TLS/user-profile authentication: 51327/51329 and TLS settings
+remain rejected, never silently downgraded. Secure the desk network and protect
+Companion/TDeck tokens. No connection or mutation is triggered merely by importing
+or installing the module; explicit controls require separately authorized setup.
 
 ## System / Status
 

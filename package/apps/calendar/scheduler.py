@@ -207,6 +207,7 @@ class ClockScheduler:
         self._reload_needed = True
 
         self._heap: List[TriggerJob] = []
+        self._loaded_events = False
         self._last_mtime: Optional[float] = None
         # track config.json mtime so we can react to config changes at runtime
         self._last_config_mtime: Optional[float] = None
@@ -447,6 +448,7 @@ class ClockScheduler:
 
         heapq.heapify(heap)
         self._heap = heap
+        self._loaded_events = True
         # Persist a concise snapshot of upcoming triggers so external CLI
         # processes can inspect the scheduled jobs even when running in a
         # different process (background scheduler). Write atomically.
@@ -618,14 +620,17 @@ class ClockScheduler:
         if action_type in ("videohub_preset", "routing_preset"):
             selection = getattr(job.trigger, "preset_action", None) or {}
             if action_type == "videohub_preset":
-                try:
-                    preset = int(selection['preset'])
-                    if preset < 1:
-                        return False
-                except (KeyError, TypeError, ValueError):
+                if (not isinstance(selection, dict) or set(selection) != {'preset'}
+                        or type(selection.get('preset')) is not int or selection['preset'] < 1):
                     return False
-                ok = self._execute_internal_api_action({
-                    "method": "POST", "path": f"/api/videohub/presets/{preset}/apply"}, job)
+                if self._internal_action_executor is not None:
+                    ok = bool(self._internal_action_executor(
+                        {"actionType": "videohub_preset", "preset_action": dict(selection)}, job))
+                else:
+                    # Separate-process recovery retains ordinary token authority,
+                    # never the private typed image capability.
+                    ok = self._execute_internal_api_action({
+                        "method": "POST", "path": f"/api/videohub/presets/{selection['preset']}/apply"}, job)
             else:
                 # This capability is deliberately unavailable through HTTP or
                 # generic API triggers. Only a typed scheduler job can invoke it.
@@ -634,7 +639,8 @@ class ClockScheduler:
             _activity_log_scheduler_event(
                 action="scheduler.trigger." + action_type,
                 summary=f"Scheduled {action_type.replace('_', ' ')} {'accepted' if ok else 'failed'} for '{job.event.name}'",
-                status="success" if ok else "failure", job=job, details=selection)
+                status=("info" if action_type == "videohub_preset" else "success") if ok else "failure",
+                job=job, details=selection)
             return ok
         if action_type == "api":
             api = getattr(job.trigger, "api", None)
@@ -838,6 +844,7 @@ class ClockScheduler:
         """
 
         fired = 0
+        schedule_changed = False
         while not self._stop.is_set():
             current = now if now is not None else datetime.now()
             with self._cv:
@@ -849,8 +856,20 @@ class ClockScheduler:
                 heapq.heappop(self._heap)
 
             trigger_success = False
+            admitted = False
             try:
-                trigger_success = bool(self._handle_trigger(job))
+                with storage.event_lock:
+                    if self._loaded_events:
+                        current_events = storage.load_events(self.events_file)
+                        saved = next((event for event in current_events if event.id == job.event.id), None)
+                        valid = bool(saved and saved.active and saved.occurs_on(job.occurrence.date())
+                                     and saved.time == job.occurrence.time()
+                                     and any(trigger.to_dict() == job.trigger.to_dict() for trigger in saved.times))
+                        if not valid:
+                            schedule_changed = True
+                            continue
+                    admitted = True
+                    trigger_success = bool(self._handle_trigger(job))
             except Exception as exc:
                 self._last_error = f"Trigger handler {type(exc).__name__}: {exc}"
                 logger.exception(
@@ -861,11 +880,12 @@ class ClockScheduler:
                 )
                 print(f"[CLOCK] Trigger handler error: {exc}")
             finally:
-                fired += 1
-                self._last_trigger_at = datetime.now()
-                self._last_trigger_due = job.due
-                self._last_trigger_event = str(getattr(job.event, "name", "") or "")
-                self._last_trigger_success = trigger_success
+                if admitted:
+                    fired += 1
+                    self._last_trigger_at = datetime.now()
+                    self._last_trigger_due = job.due
+                    self._last_trigger_event = str(getattr(job.event, "name", "") or "")
+                    self._last_trigger_success = trigger_success
 
             if self.debug:
                 with self._cv:
@@ -901,8 +921,11 @@ class ClockScheduler:
                         # AFTER triggers: it can return this same occurrence,
                         # after which every cue is filtered as already due and
                         # the event vanishes.
-                        next_occ = job.occurrence + timedelta(days=7)
                         comparison_now = now if now is not None else datetime.now()
+                        next_occ = next_weekly_occurrence(
+                            job.event, max(comparison_now, job.occurrence + timedelta(days=7) - timedelta(seconds=1)))
+                        if next_occ is None:
+                            continue
                         with self._cv:
                             push_triggers_for_occurrence(
                                 self._heap,
@@ -923,6 +946,12 @@ class ClockScheduler:
                         getattr(job.event, "name", ""),
                     )
 
+        if schedule_changed:
+            # Drain independently valid same-time jobs before rebuilding: a skipped
+            # series must not discard a special event whose cue is already due.
+            with self._cv:
+                self._reload_needed = True
+                self._cv.notify_all()
         return fired
 
     def _run_forever(self) -> None:
@@ -991,9 +1020,13 @@ def next_weekly_occurrence(event: Event, now: datetime) -> Optional[datetime]:
                 return True
         return False
 
+    if not event.active:
+        return None
     base = datetime.combine(event.date, event.time)
 
     if not event.repeating:
+        if not event.occurs_on(event.date):
+            return None
         # Non-repeating events can still have AFTER triggers pending even if the
         # base event time is already in the past.
         if base > now:
@@ -1016,13 +1049,18 @@ def next_weekly_occurrence(event: Event, now: datetime) -> Optional[datetime]:
         last_date = first_date
     last_occ = datetime.combine(last_date, event.time)
 
-    if last_occ > now:
-        return last_occ
-
-    if _has_future_trigger(last_occ):
-        return last_occ
-
-    return last_occ + timedelta(days=7)
+    candidate = last_occ
+    if candidate <= now and not _has_future_trigger(candidate):
+        candidate += timedelta(days=7)
+    # Finite saved exceptions; move beyond each skipped week without a fixed horizon.
+    while not event.occurs_on(candidate.date()):
+        if event.end_date is not None and candidate.date() > event.end_date:
+            return None
+        try:
+            candidate += timedelta(days=7)
+        except OverflowError:
+            return None
+    return candidate
 
 
 def push_triggers_for_occurrence(
@@ -1031,6 +1069,8 @@ def push_triggers_for_occurrence(
     occurrence: datetime,
     now: datetime,
 ) -> None:
+    if not event.active or not event.occurs_on(occurrence.date()):
+        return
     for idx, trig in enumerate(event.times):
         try:
             if not bool(getattr(trig, "enabled", True)):

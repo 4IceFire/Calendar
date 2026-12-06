@@ -2,12 +2,27 @@
   <p>Use the MixRack network address (for example DM32), not an audio, gigaACE or ME port. Surface S5000 network access is possible; verify the endpoint and firmware before enabling.</p>
   <div class="alert alert-warning">Mapping is manual: confirm each AUX's mono/stereo ordinal against the show. dLive uses different AUX IDs from DiGiCo; review group grants before allowing performers access. Saving or reading names never changes audio.</div>
   <div class="form-check form-switch mb-3"><input id="dlive-enabled" type="checkbox" class="form-check-input"><label for="dlive-enabled" class="form-check-label">Enable dLive Personal Mixes</label></div>
+  <div class="form-check form-switch mb-3"><input id="dlive-pan-enabled" type="checkbox" class="form-check-input"><label for="dlive-pan-enabled" class="form-check-label">Enable experimental AH-Net stereo AUX pan (commissioning required)</label></div>
+  <label for="dlive-pan-port" class="form-label">AH-Net TCP port (same MixRack host)</label><input id="dlive-pan-port" class="form-control mb-3" type="number" min="1" max="65535" value="51321">
+  <p class="text-muted">Pan defaults off. Import the current show to derive internal addresses for existing stereo AUX rows. The original direct two-reference proof remains supported. A one-input, equal-level or off send needs the imported model plus two other directly proven bracketing AUXes, fresh actual MIDI names and matching target levels on both AH-Net legs. Physical commissioning, Follow/Invert and FOH isolation checks are still required.</p>
+  <div class="border rounded p-3 mb-3">
+    <h3 class="h6">Current show layout</h3>
+    <p id="dlive-layout-status" role="status">Loading layout state…</p>
+    <label for="dlive-show-file" class="form-label">dLive show (.tar.gz, at most 16 MiB)</label>
+    <input id="dlive-show-file" class="form-control mb-2" type="file" accept=".tar.gz,application/gzip">
+    <p class="small text-muted">Uses saved connection and AUX rows; save setup edits first. Import/revoke sends no audio commands and grants no access. Only compact validated layout and names are retained, not scene bodies. Connection/base-channel changes require reimport. An imported file alone never authorizes pan.</p>
+    <div class="d-flex flex-wrap gap-2"><button id="dlive-show-import" type="button" class="btn btn-outline-primary">Import show layout</button><button id="dlive-show-revoke" type="button" class="btn btn-outline-danger" disabled>Revoke layout proof</button></div>
+    <p id="dlive-layout-message" class="small mt-2 mb-0" role="status"></p>
+  </div>
   <div class="row g-3 mb-3">
     <div class="col-md-6"><label for="dlive-ip" class="form-label">MixRack IP or hostname</label><input id="dlive-ip" class="form-control" autocomplete="off"></div>
     <div class="col-md-3"><label for="dlive-port" class="form-label">MIDI TCP port</label><input id="dlive-port" class="form-control" type="number" min="1" max="65535" value="51325"></div>
     <div class="col-md-3"><label for="dlive-midi-channel" class="form-label">Base MIDI channel (1–12)</label><input id="dlive-midi-channel" class="form-control" type="number" min="1" max="12" value="1"></div>
   </div>
   <p class="text-muted">MixRack plain TCP: 51325. V2.0+ Surface plain TCP: 51328. TLS ports 51327/51329 and profile authentication are not supported: do not disable site security to use this provider. Use only an approved isolated control network. Enable MIDI Send and Receive in Utility / Control / MIDI.</p>
+  <label for="dlive-surface-ip" class="form-label">Optional Surface IP for Companion cue recall (blank disables)</label>
+  <input id="dlive-surface-ip" class="form-control mb-2" autocomplete="off" aria-describedby="dlive-surface-help">
+  <p id="dlive-surface-help" class="text-muted">Surface-only plain TCP 51328, using the base MIDI channel above. No MixRack fallback or TLS support. Saving never recalls a cue. In Scene Manager, select Surface MIDI and confirm the starting cue's assigned Recall ID (0–1999), which may differ from its Scene number. The desk owns any embedded sequence; TDeck sends one recall only.</p>
   <p class="text-muted">Arrange mappings in the AUXes and Channels tabs. Manual mono/stereo ordinals and input numbers are retained when moving rows.</p>
-  <p class="text-muted">Send levels and read-only desk names are supported. Per-send mute, pan, metering and ME-1 remote control are unavailable; no whole-input mute is substituted. AUX master level/mute are available through the scoped API only, keeping the performer layout unchanged.</p>
+  <p class="text-muted">Send levels and read-only desk names are supported. Per-send mute, metering and ME-1 remote control are unavailable; stereo AUX pan is experimental and opt-in; no whole-input mute is substituted. AUX master level/mute are available through the scoped API only, keeping the performer layout unchanged.</p>
 </section>

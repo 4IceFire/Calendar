@@ -33,6 +33,12 @@ The Companion client posts to:
 
 `http://<companion_ip>:<companion_port>/api/location/<page>/<row>/<column>/press`
 
+## Calendar-style Schedule
+
+**Schedule** provides month navigation and a selected-date agenda on desktop and phone. Create one-off specials or weekly series with an optional inclusive end date; skip/reinstate an individual date without pausing the series. Skipped/paused entries stay visible. Same-start-time overlaps warn without cancelling either event. Dates use the installation's local timezone, not the browser's timezone. Existing event IDs, trigger targets and action editor remain in use.
+
+See [Schedule operator guide and isolated verification](docs/calendar-scheduling.md) for the workflow, exception semantics, API fields, recovery and test commands. Navigation and previews never execute actions. Do not run a second CLI scheduler alongside the Web UI.
+
 ## Requirements
 
 - Windows/macOS/Linux
@@ -374,7 +380,7 @@ session revocation or loss of Admin access ends the test; changes that invalidat
 the target's account also stop it. Switching identities refreshes the form
 security token, so reload any other TDeck tabs before using them.
 
-Mixer settings are managed from **Config → Personal Mixes** (`/config/digico`). They are stored in `config.json` and travel with normal config transport. dLive imports are disabled pending explicit commissioning; generic Config saves cannot switch provider or retarget dLive. See [dLive setup and commissioning](docs/DLIVE_PERSONAL_MIXES.md).
+Mixer settings are managed from **Config → Personal Mixes** (`/config/digico`). They are stored in `config.json` and travel with normal config transport. dLive imports are disabled pending explicit commissioning; generic Config saves cannot switch provider or retarget dLive. See [dLive setup and commissioning](docs/DLIVE_PERSONAL_MIXES.md). Experimental stereo AUX pan defaults off and requires explicit internal bus mapping plus fresh independent MIDI/AH-Net identity checks; see [pan commissioning, observed feedback and isolated tests](docs/DLIVE_STEREO_AUX_PAN.md). Run `python tests/run_dlive_isolated.py` for relevant provider/wire/API regressions and use `tests/dlive_ui_harness.py --pan --ready-file <private-scratch>/ready.json` with `tests/browser/dlive_pan.spec.js --workers=1` for the guarded loopback browser workflow.
 
 Hisense TVs are managed from **Config → TVs**. TDeck connects directly to each TV's VIDAA MQTT service; a separate Mosquitto broker and Companion Generic MQTT connection are not required. Normal setup only asks for a TV name, stable IP address, and the TV's MAC address. Saving automatically enables the service, while the backend handles polling, reconnects, protocol/authentication detection, and selection of installed legacy/current VIDAA support files.
 
